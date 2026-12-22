@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Mic, MicOff, PhoneOff, Radio, Square } from "lucide-react";
-import { CookingIndicator } from "./CookingIndicator";
 
 export type VoiceCallState = "connecting" | "listening" | "thinking" | "speaking" | "error";
 
@@ -9,6 +8,7 @@ interface VoiceCallBarProps {
   onUserTranscript: (text: string) => void;
   onGenieEvent: (event: string, data: any) => void;
   onTurnLockChange: (locked: boolean) => void;
+  onStateChange?: (state: VoiceCallState) => void;
   onEnd: () => void;
   onError: (msg: string) => void;
 }
@@ -57,12 +57,17 @@ export function VoiceCallBar({
   onUserTranscript,
   onGenieEvent,
   onTurnLockChange,
+  onStateChange,
   onEnd,
   onError,
 }: VoiceCallBarProps) {
   const [state, setState] = useState<VoiceCallState>("connecting");
   const [elapsed, setElapsed] = useState(0);
   const [muted, setMuted] = useState(false);
+
+  useEffect(() => {
+    onStateChange?.(state);
+  }, [onStateChange, state]);
 
   const wsRef = useRef<WebSocket | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -386,19 +391,17 @@ export function VoiceCallBar({
         />
         <div className="flex items-center gap-2 text-xs font-semibold">
           <Radio className="w-3.5 h-3.5" />
-          {state === "thinking" ? (
-            <CookingIndicator variant="onOrange" />
-          ) : (
-            <span>
-              {state === "connecting"
-                ? "Connecting..."
-                : state === "speaking"
-                ? "Speaking..."
-                : state === "error"
-                ? "Connection error"
-                : "Listening..."}
-            </span>
-          )}
+          <span>
+            {state === "connecting"
+              ? "Connecting..."
+              : state === "thinking"
+              ? "Thinking..."
+              : state === "speaking"
+              ? "Speaking..."
+              : state === "error"
+              ? "Connection error"
+              : "Listening..."}
+          </span>
           <span className="font-mono text-orange-100">{formatDuration(elapsed)}</span>
         </div>
       </div>
@@ -431,7 +434,7 @@ export function VoiceCallBar({
           className="px-3 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold flex items-center gap-1"
         >
           <PhoneOff className="w-3.5 h-3.5" />
-          End Call
+          End
         </button>
       </div>
     </div>
