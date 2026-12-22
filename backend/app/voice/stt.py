@@ -49,13 +49,32 @@ def stt_available() -> bool:
 
 
 def transcribe_pcm16(pcm_bytes: bytes, sample_rate: int = 16000) -> str:
-    """Transcribe raw mono 16-bit PCM audio bytes using Faster-Whisper on CPU."""
+    """Transcribe raw mono 16-bit PCM audio bytes using Faster-Whisper on CPU.
+
+    Passes a float32 numpy array directly to avoid PyAV decoding incompatibilities
+    (e.g. av>=19 removing metadata_errors) and skip WAV/FFmpeg overhead.
+    """
     if not pcm_bytes or len(pcm_bytes) < sample_rate // 2:  # < 0.25s audio
         return ""
-    wav_bytes = _pcm16_to_wav_bytes(pcm_bytes, sample_rate=sample_rate)
+    import numpy as np
+
+    # Ensure even byte length for int16 view
+    trimmed = pcm_bytes[: len(pcm_bytes) - (len(pcm_bytes) % 2)]
+    audio = np.frombuffer(trimmed, dtype=np.int16).astype(np.float32) / 32768.0
+
+    # Resample linearly if caller sent a non-16kHz rate
+    if sample_rate != 16000 and len(audio) > 1:
+        duration = len(audio) / float(sample_rate)
+        target_len = max(1, int(round(duration * 16000)))
+        audio = np.interp(
+            np.linspace(0, len(audio) - 1, num=target_len),
+            np.arange(len(audio)),
+            audio,
+        ).astype(np.float32)
+
     model = get_whisper_model()
     segments, _info = model.transcribe(
-        io.BytesIO(wav_bytes),
+        audio,
         language="en",
         beam_size=1,
         vad_filter=True,
