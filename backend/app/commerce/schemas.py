@@ -15,6 +15,7 @@ class DishSummary(BaseModel):
     allergens: list[str]
     price: int
     prep_minutes: int
+    eta_minutes: int | None = None
     rating: float
 
 

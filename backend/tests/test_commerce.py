@@ -194,3 +194,27 @@ def test_order_lifecycle_and_cancel_window(db: Session):
     o2 = service.place_order(db, user, PlaceOrderInput(confirmation_id=p2.confirmation_id))
     cancelled = service.cancel_order(db, user, o2.order_id)
     assert cancelled.status == "CANCELLED"
+
+
+def test_search_dedup_and_dish_level_eta(db: Session):
+    from backend.app.commerce.schemas import GetMenuInput, SearchRestaurantsInput
+
+    user, _ = create_eval_user_and_token(db, diet="nonveg", allergens=[], city="Bengaluru")
+    res = service.search_restaurants(db, user, SearchRestaurantsInput(limit=10))
+    assert res.restaurants
+    for rest in res.restaurants:
+        names = [d.name.strip().lower() for d in rest.matching_dishes]
+        assert len(names) == len(set(names)), f"Duplicate dish names in {rest.id}: {names}"
+        etas = []
+        for d in rest.matching_dishes:
+            assert d.eta_minutes is not None
+            assert d.eta_minutes >= d.prep_minutes + 1
+            etas.append(d.eta_minutes)
+        assert rest.eta_minutes == min(etas)
+
+    first_id = res.restaurants[0].id
+    menu = service.get_menu(db, user, GetMenuInput(restaurant_id=first_id))
+    for d in menu.dishes:
+        assert d.eta_minutes is not None
+        assert d.eta_minutes >= d.prep_minutes + 1
+

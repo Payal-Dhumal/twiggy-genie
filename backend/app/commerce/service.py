@@ -142,7 +142,7 @@ def effective_constraints(
     return eff_diet, eff_allergens
 
 
-def _to_dish_summary(dish: Dish) -> DishSummary:
+def _to_dish_summary(dish: Dish, *, eta_minutes: int | None = None) -> DishSummary:
     return DishSummary(
         id=dish.id,
         restaurant_id=dish.restaurant_id,
@@ -153,6 +153,7 @@ def _to_dish_summary(dish: Dish) -> DishSummary:
         allergens=policy.normalize_allergens(dish.allergens_json or []),
         price=int(dish.price),
         prep_minutes=int(dish.prep_minutes),
+        eta_minutes=int(eta_minutes) if eta_minutes is not None else None,
         rating=float(dish.rating),
     )
 
@@ -277,9 +278,20 @@ def search_restaurants(db: Session, user: User, params: SearchRestaurantsInput) 
         if not matching_dishes:
             continue
 
-        # Sort dishes: best match score, highest rating, lowest price
-        matching_dishes.sort(key=lambda x: (-x[0], -x[1].rating, x[1].price))
-        top_dishes = matching_dishes[:3]
+        # Sort dishes: best match score, highest rating, lowest price, fastest ETA
+        matching_dishes.sort(key=lambda x: (-x[0], -x[1].rating, x[1].price, x[2]))
+
+        # Deduplicate repeated (restaurant_id, dish.name) rows present in dataset (739 duplicates)
+        unique_dishes: list[tuple[int, Dish, int]] = []
+        seen_names: set[str] = set()
+        for entry in matching_dishes:
+            key = entry[1].name.strip().lower()
+            if key in seen_names:
+                continue
+            seen_names.add(key)
+            unique_dishes.append(entry)
+
+        top_dishes = unique_dishes[:3]
         rep_eta = min(x[2] for x in top_dishes)
         best_score = top_dishes[0][0]
 
@@ -293,7 +305,7 @@ def search_restaurants(db: Session, user: User, params: SearchRestaurantsInput) 
             open_hours=rest.open_hours,
             is_open=rest_open,
             eta_minutes=rep_eta,
-            matching_dishes=[_to_dish_summary(x[1]) for x in top_dishes],
+            matching_dishes=[_to_dish_summary(x[1], eta_minutes=x[2]) for x in top_dishes],
         )
         # Rank open restaurants first, then query score, rating, ETA
         sort_key = (0 if rest_open else 1, -best_score, -rest.rating, rep_eta, rest.id)
@@ -346,11 +358,12 @@ def get_menu(db: Session, user: User, params: GetMenuInput) -> GetMenuOutput:
         if params.min_spice is not None and dish.spice_level < params.min_spice:
             hidden += 1
             continue
-        allowed.append(_to_dish_summary(dish))
+        dish_eta = compute_eta_minutes(dish.prep_minutes, rest.lat, rest.lng, user_lat, user_lng)
+        allowed.append(_to_dish_summary(dish, eta_minutes=dish_eta))
 
     allowed.sort(key=lambda d: (-d.rating, d.price, d.id))
     min_prep = min((d.prep_minutes for d in allowed), default=15)
-    eta = compute_eta_minutes(min_prep, rest.lat, rest.lng, user_lat, user_lng)
+    eta = min((d.eta_minutes for d in allowed if d.eta_minutes is not None), default=compute_eta_minutes(min_prep, rest.lat, rest.lng, user_lat, user_lng))
 
     return GetMenuOutput(
         restaurant_id=rest.id,

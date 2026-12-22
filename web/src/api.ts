@@ -47,6 +47,16 @@ export const api = {
     }),
   revokeToken: (id: string) => jsonFetch<{ ok: boolean }>(`/api/tokens/${id}`, { method: "DELETE" }),
   getCart: () => jsonFetch<Cart>("/api/cart"),
+  setCartItem: (dish_id: string, quantity: number, replace_cart = false) =>
+    jsonFetch<Cart>("/api/cart/items", {
+      method: "POST",
+      body: JSON.stringify({ dish_id, quantity, mode: "set", replace_cart }),
+    }),
+  addCartItem: (dish_id: string, quantity = 1, replace_cart = false) =>
+    jsonFetch<Cart>("/api/cart/items", {
+      method: "POST",
+      body: JSON.stringify({ dish_id, quantity, mode: "add", replace_cart }),
+    }),
   clearCart: () => jsonFetch<Cart>("/api/cart", { method: "DELETE" }),
   listOrders: () => jsonFetch<Order[]>("/api/orders"),
   cancelOrder: (orderId: string) =>

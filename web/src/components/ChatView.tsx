@@ -1,8 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Check,
   ChevronDown,
   ChevronRight,
+  Clock,
+  Flame,
+  Minus,
+  Plus,
   Send,
   ShoppingBag,
   Sparkles,
@@ -18,7 +23,10 @@ interface DishOption {
   name: string;
   price: number;
   spice_level: number;
+  prep_minutes?: number;
+  eta_minutes?: number | null;
   rating: number;
+  jain_friendly?: boolean;
   allergens?: string[];
   veg_type?: string;
 }
@@ -32,11 +40,35 @@ interface RestaurantOption {
   dishes: DishOption[];
 }
 
-function extractOptionsFromTrace(trace?: ToolTraceItem[], assistantContent?: string): RestaurantOption[] {
+interface FlatFoodCard {
+  restaurantId: string;
+  restaurantName: string;
+  restaurantRating: number;
+  dish: DishOption;
+  etaMinutes: number;
+}
+
+function dietBadge(dish: DishOption): { label: string; cls: string } | null {
+  if (dish.jain_friendly) return { label: "Jain", cls: "bg-emerald-50 text-emerald-700 border-emerald-200" };
+  if (dish.veg_type === "veg") return { label: "Veg", cls: "bg-emerald-50 text-emerald-700 border-emerald-200" };
+  if (dish.veg_type === "egg") return { label: "Egg", cls: "bg-amber-50 text-amber-700 border-amber-200" };
+  if (dish.veg_type === "nonveg") return { label: "Non-veg", cls: "bg-rose-50 text-rose-700 border-rose-200" };
+  return null;
+}
+
+function spiceLabel(level: number): string | null {
+  if (level <= 0) return null;
+  if (level <= 1) return "Mild";
+  if (level === 2) return "Medium";
+  if (level === 3) return "Spicy";
+  return "Very spicy";
+}
+
+function extractFoodCards(trace?: ToolTraceItem[], assistantContent?: string): FlatFoodCard[] {
   if (!trace || !trace.length) return [];
   const replyLower = (assistantContent || "").toLowerCase();
+  if (!replyLower.trim()) return [];
 
-  // Gather all restaurants/dishes returned by successful search_restaurants / get_menu calls
   const allRestaurants: RestaurantOption[] = [];
   for (let i = trace.length - 1; i >= 0; i--) {
     const t = trace[i];
@@ -70,76 +102,121 @@ function extractOptionsFromTrace(trace?: ToolTraceItem[], assistantContent?: str
     }
   }
 
-  // Only keep restaurants AND dishes that the assistant actually mentioned in its reply
-  if (!replyLower.trim()) return [];
-  const relevant: RestaurantOption[] = [];
-  const seenRestIds = new Set<string>();
-
+  // Only include restaurants & dishes actually mentioned in the assistant's reply, deduplicated
+  const cards: FlatFoodCard[] = [];
+  const seenKeys = new Set<string>();
   for (const r of allRestaurants) {
-    if (seenRestIds.has(r.id)) continue;
     if (!replyLower.includes(r.name.toLowerCase())) continue;
-
-    const seenDishNames = new Set<string>();
-    const matchedDishes: DishOption[] = [];
     for (const d of r.dishes) {
       const nameLow = d.name.toLowerCase();
       if (!replyLower.includes(nameLow)) continue;
-      const dedupeKey = `${nameLow}|${d.price}`;
-      if (seenDishNames.has(dedupeKey)) continue;
-      seenDishNames.add(dedupeKey);
-      matchedDishes.push(d);
-    }
-
-    if (matchedDishes.length > 0) {
-      seenRestIds.add(r.id);
-      relevant.push({ ...r, dishes: matchedDishes });
+      const dedupeKey = `${r.id}|${nameLow}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+      cards.push({
+        restaurantId: r.id,
+        restaurantName: r.name,
+        restaurantRating: r.rating,
+        dish: d,
+        etaMinutes: typeof d.eta_minutes === "number" ? d.eta_minutes : r.eta_minutes,
+      });
     }
   }
-
-  return relevant;
+  return cards;
 }
 
-function QuickSelectCards({
-  options,
+function FoodRecommendationCards({
+  cards,
   disabled,
-  onSelect,
+  addedDishIds,
+  onAddToCart,
 }: {
-  options: RestaurantOption[];
+  cards: FlatFoodCard[];
   disabled: boolean;
-  onSelect: (rest: RestaurantOption, dish: DishOption) => void;
+  addedDishIds: Record<string, boolean>;
+  onAddToCart: (card: FlatFoodCard) => void;
 }) {
-  if (!options.length) return null;
+  if (!cards.length) return null;
   return (
-    <div className="mt-3 space-y-2">
-      <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">
-        Click an option to order
-      </div>
-      <div className="grid gap-2">
-        {options.map((r) => (
-          <div key={r.id} className="rounded-xl border border-slate-200 bg-white p-2.5 space-y-1.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-semibold text-slate-900">{r.name}</span>
-              <span className="text-slate-500">
-                ★ {r.rating} · {r.eta_minutes} min
-              </span>
+    <div className="mt-3 grid sm:grid-cols-2 gap-2.5">
+      {cards.map((card) => {
+        const d = card.dish;
+        const diet = dietBadge(d);
+        const spice = spiceLabel(d.spice_level);
+        const isAdded = Boolean(addedDishIds[d.id]);
+        const allergens = Array.isArray(d.allergens) ? d.allergens : null;
+
+        return (
+          <div
+            key={d.id}
+            className="rounded-xl border border-slate-200 bg-white p-3 flex flex-col justify-between gap-2.5 hover:border-orange-300 transition shadow-sm"
+          >
+            <div className="space-y-1.5">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="font-semibold text-sm text-slate-900 leading-tight truncate">{d.name}</div>
+                  <div className="text-xs text-slate-500 mt-0.5 truncate">
+                    {card.restaurantName} · ★ {card.restaurantRating.toFixed(1)}
+                  </div>
+                </div>
+                <div className="text-sm font-bold text-slate-900 shrink-0">₹{d.price}</div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                {diet && (
+                  <span className={`px-1.5 py-0.5 rounded border font-medium ${diet.cls}`}>{diet.label}</span>
+                )}
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">
+                  <Clock className="w-3 h-3 text-slate-500" />
+                  ETA {card.etaMinutes} min
+                </span>
+                {typeof d.prep_minutes === "number" && (
+                  <span className="px-1.5 py-0.5 rounded bg-slate-50 text-slate-500">
+                    Prep {d.prep_minutes} min
+                  </span>
+                )}
+                {spice && (
+                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-orange-50 text-twiggy-700 font-medium">
+                    <Flame className="w-3 h-3" />
+                    {spice}
+                  </span>
+                )}
+              </div>
+
+              <div className="text-[11px] text-slate-500">
+                {allergens === null
+                  ? "Allergen info unavailable"
+                  : allergens.length > 0
+                  ? `Contains: ${allergens.join(", ")}`
+                  : "No listed allergens"}
+              </div>
             </div>
-            <div className="flex flex-wrap gap-1.5">
-              {r.dishes.map((d) => (
-                <button
-                  key={d.id}
-                  type="button"
-                  disabled={disabled}
-                  onClick={() => onSelect(r, d)}
-                  className="text-left px-2.5 py-1.5 rounded-lg border border-orange-200 bg-orange-50/60 hover:bg-orange-100 hover:border-twiggy-500 transition text-xs disabled:opacity-50"
-                >
-                  <span className="font-medium text-slate-800">{d.name}</span>
-                  <span className="ml-1.5 font-semibold text-twiggy-700">₹{d.price}</span>
-                </button>
-              ))}
-            </div>
+
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => onAddToCart(card)}
+              className={`w-full py-1.5 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition disabled:opacity-50 ${
+                isAdded
+                  ? "bg-emerald-600 text-white"
+                  : "bg-twiggy-500 hover:bg-twiggy-600 text-white"
+              }`}
+            >
+              {isAdded ? (
+                <>
+                  <Check className="w-3.5 h-3.5" />
+                  Added
+                </>
+              ) : (
+                <>
+                  <Plus className="w-3.5 h-3.5" />
+                  Add to cart
+                </>
+              )}
+            </button>
           </div>
-        ))}
-      </div>
+        );
+      })}
     </div>
   );
 }
@@ -193,6 +270,8 @@ export function ChatView({ profile }: { profile: Profile }) {
   const [preview, setPreview] = useState<PreviewOrder | null>(null);
   const [orders, setOrders] = useState<Order[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [addedDishIds, setAddedDishIds] = useState<Record<string, boolean>>({});
+  const [cartBusy, setCartBusy] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -308,6 +387,42 @@ export function ChatView({ profile }: { profile: Profile }) {
     sendTurn({ message: trimmed });
   };
 
+  const handleAddDishCard = async (card: FlatFoodCard) => {
+    setError(null);
+    setCartBusy(true);
+    try {
+      const updated = await api.addCartItem(card.dish.id, 1);
+      setCart(updated);
+      setPreview(null);
+      setAddedDishIds((prev) => ({ ...prev, [card.dish.id]: true }));
+      setTimeout(() => {
+        setAddedDishIds((prev) => {
+          const next = { ...prev };
+          delete next[card.dish.id];
+          return next;
+        });
+      }, 1500);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not add item to cart");
+    } finally {
+      setCartBusy(false);
+    }
+  };
+
+  const handleUpdateQty = async (dishId: string, nextQty: number) => {
+    setError(null);
+    setCartBusy(true);
+    try {
+      const updated = await api.setCartItem(dishId, Math.max(0, nextQty));
+      setCart(updated);
+      setPreview(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not update cart");
+    } finally {
+      setCartBusy(false);
+    }
+  };
+
   const handleClearCart = async () => {
     try {
       const c = await api.clearCart();
@@ -409,14 +524,11 @@ export function ChatView({ profile }: { profile: Profile }) {
                   m.content
                 )}
                 {m.role === "assistant" && m.tool_trace && (
-                  <QuickSelectCards
-                    options={extractOptionsFromTrace(m.tool_trace, m.content)}
-                    disabled={busy}
-                    onSelect={(rest, dish) =>
-                      sendTurn({
-                        message: `Add 1x ${dish.name} from ${rest.name} (dish ${dish.id}) to my cart and show me the preview`,
-                      })
-                    }
+                  <FoodRecommendationCards
+                    cards={extractFoodCards(m.tool_trace, m.content)}
+                    disabled={busy || cartBusy}
+                    addedDishIds={addedDishIds}
+                    onAddToCart={handleAddDishCard}
                   />
                 )}
                 {m.role === "assistant" && m.tool_trace && <ToolTraceBlock trace={m.tool_trace} />}
@@ -532,28 +644,79 @@ export function ChatView({ profile }: { profile: Profile }) {
           {!cart || cart.items.length === 0 ? (
             <p className="text-xs text-slate-400">Your cart is empty.</p>
           ) : (
-            <div className="space-y-2">
-              <div className="text-xs font-medium text-slate-700">{cart.restaurant_name}</div>
-              {cart.items.map((it) => (
-                <div key={it.dish_id} className="flex justify-between text-xs text-slate-600">
-                  <span>
-                    {it.quantity}× {it.name}
-                  </span>
-                  <span className="font-medium text-slate-800">₹{it.line_total}</span>
-                </div>
-              ))}
-              <div className="border-t border-slate-100 pt-2 flex justify-between text-sm font-semibold">
-                <span>Total</span>
-                <span>₹{cart.total}</span>
+            <div className="space-y-3">
+              <div className="text-xs font-semibold text-slate-800">{cart.restaurant_name}</div>
+              <div className="space-y-2">
+                {cart.items.map((it) => (
+                  <div key={it.dish_id} className="flex items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-slate-800 font-medium truncate">{it.name}</div>
+                      <div className="text-[11px] text-slate-400">₹{it.unit_price} each</div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={cartBusy}
+                        onClick={() => handleUpdateQty(it.dish_id, it.quantity - 1)}
+                        className="w-6 h-6 rounded-md border border-slate-200 flex items-center justify-center text-slate-600 hover:bg-slate-100 disabled:opacity-50"
+                        title={it.quantity === 1 ? "Remove item" : "Decrease quantity"}
+                      >
+                        <Minus className="w-3 h-3" />
+                      </button>
+                      <span className="w-4 text-center font-semibold text-slate-800">{it.quantity}</span>
+                      <button
+                        type="button"
+                        disabled={cartBusy}
+                        onClick={() => handleUpdateQty(it.dish_id, it.quantity + 1)}
+                        className="w-6 h-6 rounded-md border border-slate-200 flex items-center justify-center text-slate-600 hover:bg-slate-100 disabled:opacity-50"
+                        title="Increase quantity"
+                      >
+                        <Plus className="w-3 h-3" />
+                      </button>
+                    </div>
+                    <div className="w-12 text-right font-semibold text-slate-900 shrink-0">
+                      ₹{it.line_total}
+                    </div>
+                  </div>
+                ))}
               </div>
+
+              <div className="border-t border-slate-100 pt-2 space-y-1 text-xs">
+                <div className="flex justify-between text-slate-500">
+                  <span>Subtotal</span>
+                  <span>₹{cart.total}</span>
+                </div>
+                <div className="flex justify-between text-slate-500">
+                  <span>Delivery fee</span>
+                  <span className="text-emerald-600 font-medium">Free (₹0)</span>
+                </div>
+                <div className="flex justify-between text-sm font-bold text-slate-900 pt-1">
+                  <span>Total</span>
+                  <span>₹{cart.total}</span>
+                </div>
+              </div>
+
               {cart.eta_minutes && (
-                <div className="text-xs text-slate-500">Estimated delivery: {cart.eta_minutes} min</div>
+                <div className="text-xs text-slate-500 flex items-center gap-1">
+                  <Clock className="w-3.5 h-3.5 text-slate-400" />
+                  Estimated delivery: {cart.eta_minutes} min
+                </div>
               )}
               {cart.warnings.map((w, i) => (
                 <div key={i} className="text-xs text-amber-700 bg-amber-50 p-2 rounded">
                   {w}
                 </div>
               ))}
+              {!preview && (
+                <button
+                  type="button"
+                  disabled={busy || cartBusy}
+                  onClick={() => sendTurn({ message: "Preview my order" })}
+                  className="w-full py-2 rounded-lg bg-twiggy-500 hover:bg-twiggy-600 text-white text-xs font-semibold transition disabled:opacity-50"
+                >
+                  Review order
+                </button>
+              )}
             </div>
           )}
         </div>
