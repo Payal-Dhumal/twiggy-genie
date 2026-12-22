@@ -110,7 +110,15 @@ class MCPToolClient:
             try:
                 parsed = json.loads(text)
             except json.JSONDecodeError:
-                parsed = {"message": text}
+                # MCP v2 ToolError prefixes messages like "Error executing tool X: {...}"
+                brace_idx = text.find("{")
+                if brace_idx != -1:
+                    try:
+                        parsed = json.loads(text[brace_idx:])
+                    except json.JSONDecodeError:
+                        parsed = {"message": text}
+                else:
+                    parsed = {"message": text}
         if is_error:
             return {"ok": False, "error": parsed}
         return {"ok": True, "data": parsed}

@@ -140,3 +140,44 @@ async def test_mcp_e2e_and_injection_defence(test_db_url):
 
             cancel_resp = await _mcp_rpc(client, token, "tools/call", {"name": "cancel_order", "arguments": {"order_id": order_id}})
             assert cancel_resp.json()["result"]["structuredContent"]["status"] == "CANCELLED"
+
+
+@pytest.mark.asyncio
+async def test_checkout_endpoints_use_mcp_tools(test_db_url):
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost:8000") as client:
+            ev = await client.post("/api/eval/token", json={"diet": "veg", "allergens": [], "city": "Bengaluru"})
+            token = ev.json()["token"]
+            headers = {"Authorization": f"Bearer {token}"}
+
+            rests = (await client.get("/api/restaurants?limit=3", headers=headers)).json()["restaurants"]
+            open_rest = next(r for r in rests if r["is_open"] and r["matching_dishes"])
+            dish_id = open_rest["matching_dishes"][0]["id"]
+
+            add_resp = await client.post("/api/cart/items", headers=headers, json={"dish_id": dish_id, "quantity": 1})
+            assert add_resp.status_code == 200
+
+            prev_resp = await client.post("/api/checkout/preview", headers=headers)
+            assert prev_resp.status_code == 200
+            prev = prev_resp.json()
+            assert prev["confirmation_id"]
+
+            # Invalid confirmation rejected
+            bad = await client.post("/api/checkout/place", headers=headers, json={"confirmation_id": "invalid-id"})
+            assert bad.status_code == 400
+            assert bad.json()["detail"]["code"] == "CONFIRMATION_INVALID"
+
+            # Valid confirmation places order and returns full timeline + items
+            ok = await client.post(
+                "/api/checkout/place",
+                headers=headers,
+                json={"confirmation_id": prev["confirmation_id"]},
+            )
+            assert ok.status_code == 200
+            order = ok.json()
+            assert order["status"] == "PLACED"
+            assert order["timeline"] and order["items"]
+            assert order["can_cancel"] is True
+

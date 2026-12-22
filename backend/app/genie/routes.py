@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -20,6 +20,65 @@ class ChatRequest(BaseModel):
     conversation_id: str | None = None
     confirm_button: bool = False
     cancel_preview: bool = False
+
+
+class CheckoutPlaceRequest(BaseModel):
+    confirmation_id: str = Field(min_length=1)
+    acknowledged_total: int | None = None
+
+
+def _make_mcp_client(request: Request, user, db: Session) -> MCPToolClient:
+    import httpx
+
+    auth_header = request.headers.get("authorization") or ""
+    if auth_header.lower().startswith("bearer "):
+        mcp_token = extract_raw_token(request) or ""
+    else:
+        mcp_token, _ = issue_token(db, user, label="genie-ephemeral", is_session=True, ttl_hours=1)
+    settings = get_settings()
+    mcp_url = f"{settings.public_base_url}/mcp"
+    transport = httpx.ASGITransport(app=request.app)
+    return MCPToolClient(mcp_url=mcp_url, bearer_token=mcp_token, transport=transport)
+
+
+@router.post("/checkout/preview")
+async def checkout_preview(
+    request: Request,
+    user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Run the existing preview_order MCP tool directly for the authenticated user."""
+    mcp_client = _make_mcp_client(request, user, db)
+    res = await mcp_client.call_tool("preview_order", {})
+    if not res["ok"]:
+        err = res.get("error") or {"code": "PREVIEW_ERROR", "message": "Could not preview order."}
+        raise HTTPException(status_code=400, detail=err)
+    return res["data"]
+
+
+@router.post("/checkout/place")
+async def checkout_place(
+    payload: CheckoutPlaceRequest,
+    request: Request,
+    user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Run the existing place_order + track_order MCP tools directly for the authenticated user."""
+    mcp_client = _make_mcp_client(request, user, db)
+    args: dict = {"confirmation_id": payload.confirmation_id}
+    if payload.acknowledged_total is not None:
+        args["acknowledged_total"] = payload.acknowledged_total
+
+    res = await mcp_client.call_tool("place_order", args)
+    if not res["ok"]:
+        err = res.get("error") or {"code": "ORDER_ERROR", "message": "Could not place order."}
+        raise HTTPException(status_code=400, detail=err)
+
+    order_data = res["data"]
+    track_res = await mcp_client.call_tool("track_order", {"order_id": order_data["order_id"]})
+    if track_res["ok"]:
+        return track_res["data"]
+    return order_data
 
 
 @router.post("/chat")

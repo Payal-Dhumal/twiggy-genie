@@ -1,4 +1,15 @@
-import type { Cart, Order, Profile, TokenInfo, ToolTraceItem } from "./types";
+import type { Cart, Order, PreviewOrder, Profile, TokenInfo, ToolTraceItem } from "./types";
+
+export class ApiError extends Error {
+  code?: string;
+  status: number;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
 
 async function jsonFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
@@ -11,14 +22,18 @@ async function jsonFetch<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
+    let code: string | undefined;
     try {
       const data = await res.json();
       if (typeof data.detail === "string") msg = data.detail;
-      else if (data.detail?.message) msg = data.detail.message;
+      else if (data.detail?.message) {
+        msg = data.detail.message;
+        code = data.detail.code;
+      }
     } catch {
       // ignore
     }
-    throw new Error(msg);
+    throw new ApiError(msg, res.status, code);
   }
   return res.json() as Promise<T>;
 }
@@ -58,6 +73,17 @@ export const api = {
       body: JSON.stringify({ dish_id, quantity, mode: "add", replace_cart }),
     }),
   clearCart: () => jsonFetch<Cart>("/api/cart", { method: "DELETE" }),
+  previewCheckout: () =>
+    jsonFetch<PreviewOrder>("/api/checkout/preview", { method: "POST" }),
+  placeCheckout: (confirmation_id: string, acknowledged_total?: number) =>
+    jsonFetch<Order>("/api/checkout/place", {
+      method: "POST",
+      body: JSON.stringify(
+        acknowledged_total !== undefined
+          ? { confirmation_id, acknowledged_total }
+          : { confirmation_id }
+      ),
+    }),
   listOrders: () => jsonFetch<Order[]>("/api/orders"),
   cancelOrder: (orderId: string) =>
     jsonFetch<{ order_id: string; status: string }>(`/api/orders/${orderId}/cancel`, { method: "POST" }),

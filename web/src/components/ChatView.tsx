@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
@@ -13,7 +14,7 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
-import { api, streamChat } from "../api";
+import { ApiError, api, streamChat } from "../api";
 import type { Cart, ChatMessage, Order, PreviewOrder, Profile, ToolTraceItem } from "../types";
 import { OrderTracker } from "./OrderTracker";
 import { SafeMarkdown } from "./SafeMarkdown";
@@ -270,9 +271,14 @@ export function ChatView({ profile }: { profile: Profile }) {
   const [preview, setPreview] = useState<PreviewOrder | null>(null);
   const [orders, setOrders] = useState<Order[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [addedDishIds, setAddedDishIds] = useState<Record<string, boolean>>({});
   const [cartBusy, setCartBusy] = useState(false);
+  const [highValueAckStep, setHighValueAckStep] = useState(false);
+  const [lastPlacedOrder, setLastPlacedOrder] = useState<Order | null>(null);
+  const [highlightedOrderId, setHighlightedOrderId] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const ordersRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     api.getCart().then(setCart).catch(() => {});
@@ -423,6 +429,82 @@ export function ChatView({ profile }: { profile: Profile }) {
     }
   };
 
+  const handleProceedToCheckout = async () => {
+    setError(null);
+    setNotice(null);
+    setLastPlacedOrder(null);
+    setHighValueAckStep(false);
+    setCartBusy(true);
+    try {
+      const prev = await api.previewCheckout();
+      setPreview(prev);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not generate order preview");
+    } finally {
+      setCartBusy(false);
+    }
+  };
+
+  const handleConfirmPlaceOrder = async () => {
+    if (!preview) return;
+    setError(null);
+    setNotice(null);
+
+    // High-value order (> ₹2,000) requires a second explicit confirmation click
+    if (preview.needs_high_value_ack && !highValueAckStep) {
+      setHighValueAckStep(true);
+      setNotice(
+        `This order is ₹${preview.total} (above ₹2,000). Click "Confirm ₹${preview.total} and Place Order" to proceed.`
+      );
+      return;
+    }
+
+    setCartBusy(true);
+    try {
+      const ackTotal = preview.needs_high_value_ack ? preview.total : undefined;
+      const placed = await api.placeCheckout(preview.confirmation_id, ackTotal);
+      setPreview(null);
+      setHighValueAckStep(false);
+      setLastPlacedOrder(placed);
+      setOrders((prev) => {
+        const rest = prev.filter((x) => x.order_id !== placed.order_id);
+        return [placed, ...rest];
+      });
+      const freshCart = await api.getCart();
+      setCart(freshCart);
+    } catch (err) {
+      const apiErr = err instanceof ApiError ? err : null;
+      if (
+        apiErr &&
+        (apiErr.code === "CONFIRMATION_EXPIRED" ||
+          apiErr.code === "CONFIRMATION_INVALID" ||
+          apiErr.code === "CART_CHANGED")
+      ) {
+        // Automatically refresh preview so user can confirm the new valid confirmation ID
+        try {
+          const freshPreview = await api.previewCheckout();
+          setPreview(freshPreview);
+          setHighValueAckStep(false);
+          setNotice(
+            "Your previous preview expired or your cart changed. A fresh preview is ready — please confirm to place your order."
+          );
+          return;
+        } catch {
+          // Fall through to showing original error
+        }
+      }
+      setError(err instanceof Error ? err.message : "Could not place order");
+    } finally {
+      setCartBusy(false);
+    }
+  };
+
+  const handleTrackOrderClick = (orderId: string) => {
+    setHighlightedOrderId(orderId);
+    ordersRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    setTimeout(() => setHighlightedOrderId((cur) => (cur === orderId ? null : cur)), 2500);
+  };
+
   const handleClearCart = async () => {
     try {
       const c = await api.clearCart();
@@ -543,56 +625,119 @@ export function ChatView({ profile }: { profile: Profile }) {
           ))}
 
           {preview && preview.confirmation_id && Array.isArray(preview.items) && (
-            <div className="rounded-xl border-2 border-twiggy-500 bg-orange-50/60 p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-bold text-slate-900">Order Preview — {preview.restaurant_name}</h3>
-                <span className="text-xs font-medium text-twiggy-700">ETA {preview.eta_minutes} min</span>
+            <div className="rounded-xl border-2 border-twiggy-500 bg-orange-50/70 p-4 space-y-3 shadow-sm">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">Order Preview — {preview.restaurant_name}</h3>
+                  <p className="text-[11px] text-slate-500">Deliver to: {preview.address}</p>
+                </div>
+                <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-white border border-orange-200 text-twiggy-700 shrink-0">
+                  ETA {preview.eta_minutes} min
+                </span>
               </div>
-              <div className="text-xs text-slate-600 space-y-1">
+
+              <div className="rounded-lg bg-white border border-orange-100 p-2.5 text-xs text-slate-700 space-y-1.5">
                 {preview.items.map((it) => (
-                  <div key={it.dish_id} className="flex justify-between">
+                  <div key={it.dish_id} className="flex justify-between gap-2">
                     <span>
                       {it.quantity}× {it.name}
                     </span>
-                    <span className="font-medium">₹{it.line_total}</span>
+                    <span className="font-medium text-slate-900">₹{it.line_total}</span>
                   </div>
                 ))}
               </div>
-              <div className="flex justify-between text-sm font-bold border-t border-orange-200 pt-2">
-                <span>Total</span>
-                <span>₹{preview.total}</span>
+
+              <div className="space-y-1 text-xs border-t border-orange-200 pt-2">
+                <div className="flex justify-between text-slate-600">
+                  <span>Subtotal</span>
+                  <span>₹{preview.total}</span>
+                </div>
+                <div className="flex justify-between text-slate-600">
+                  <span>Delivery charges</span>
+                  <span className="text-emerald-700 font-medium">Free (₹0)</span>
+                </div>
+                <div className="flex justify-between text-slate-600">
+                  <span>Taxes</span>
+                  <span>₹0</span>
+                </div>
+                <div className="flex justify-between text-sm font-bold text-slate-900 pt-1">
+                  <span>Total</span>
+                  <span>₹{preview.total}</span>
+                </div>
               </div>
-              <div className="text-xs text-slate-500">Deliver to: {preview.address}</div>
+
               {preview.needs_high_value_ack && (
-                <div className="flex items-center gap-2 p-2 rounded-lg bg-amber-100 text-amber-900 text-xs">
+                <div className="flex items-center gap-2 p-2.5 rounded-lg bg-amber-100 text-amber-900 text-xs">
                   <AlertTriangle className="w-4 h-4 shrink-0" />
-                  <span>Order exceeds ₹2,000 — requires a second explicit confirmation.</span>
+                  <span>
+                    {highValueAckStep
+                      ? `Final confirmation required for high-value order of ₹${preview.total}.`
+                      : "Order exceeds ₹2,000 — requires an additional explicit confirmation."}
+                  </span>
                 </div>
               )}
               {preview.warnings?.map((w, i) => (
-                <div key={i} className="text-xs text-amber-800">
+                <div key={i} className="text-xs text-amber-800 bg-amber-50 p-2 rounded">
                   ⚠ {w}
                 </div>
               ))}
               <div className="flex gap-2">
                 <button
                   type="button"
-                  disabled={busy}
-                  onClick={() => sendTurn({ message: "Confirm", confirm_button: true })}
-                  className="flex-1 py-2 rounded-lg bg-twiggy-600 hover:bg-twiggy-700 text-white text-xs font-semibold disabled:opacity-50"
+                  disabled={busy || cartBusy}
+                  onClick={handleConfirmPlaceOrder}
+                  className="flex-1 py-2.5 rounded-lg bg-twiggy-600 hover:bg-twiggy-700 text-white text-xs font-semibold disabled:opacity-50 transition"
                 >
-                  {preview.needs_high_value_ack ? "Confirm ₹" + preview.total : "Confirm & Place Order"}
+                  {cartBusy
+                    ? "Placing order..."
+                    : preview.needs_high_value_ack && highValueAckStep
+                    ? `Confirm ₹${preview.total} and Place Order`
+                    : "Confirm and Place Order"}
                 </button>
                 <button
                   type="button"
-                  disabled={busy}
-                  onClick={() => sendTurn({ message: "Cancel", cancel_preview: true })}
-                  className="px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50"
+                  disabled={busy || cartBusy}
+                  onClick={() => {
+                    setPreview(null);
+                    setHighValueAckStep(false);
+                    setNotice(null);
+                  }}
+                  className="px-4 py-2.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50"
                 >
                   Cancel
                 </button>
               </div>
             </div>
+          )}
+
+          {lastPlacedOrder && (
+            <div className="rounded-xl border border-emerald-300 bg-emerald-50 p-4 space-y-2.5">
+              <div className="flex items-center gap-2 text-emerald-800">
+                <CheckCircle2 className="w-5 h-5 shrink-0" />
+                <div>
+                  <div className="text-sm font-bold">Order placed successfully!</div>
+                  <div className="text-xs text-emerald-700">
+                    Order #{lastPlacedOrder.order_id.slice(0, 8)} · {lastPlacedOrder.restaurant_name} · ETA{" "}
+                    {lastPlacedOrder.eta_minutes} min
+                  </div>
+                </div>
+              </div>
+              <div className="text-xs text-emerald-900">
+                {(lastPlacedOrder.items ?? []).map((i) => `${i.quantity}× ${i.name}`).join(", ")} ·{" "}
+                <span className="font-semibold">₹{lastPlacedOrder.total}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleTrackOrderClick(lastPlacedOrder.order_id)}
+                className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition"
+              >
+                Track Order
+              </button>
+            </div>
+          )}
+
+          {notice && (
+            <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs">{notice}</div>
           )}
 
           {error && (
@@ -690,6 +835,10 @@ export function ChatView({ profile }: { profile: Profile }) {
                   <span>Delivery fee</span>
                   <span className="text-emerald-600 font-medium">Free (₹0)</span>
                 </div>
+                <div className="flex justify-between text-slate-500">
+                  <span>Taxes</span>
+                  <span>₹0</span>
+                </div>
                 <div className="flex justify-between text-sm font-bold text-slate-900 pt-1">
                   <span>Total</span>
                   <span>₹{cart.total}</span>
@@ -711,24 +860,35 @@ export function ChatView({ profile }: { profile: Profile }) {
                 <button
                   type="button"
                   disabled={busy || cartBusy}
-                  onClick={() => sendTurn({ message: "Preview my order" })}
-                  className="w-full py-2 rounded-lg bg-twiggy-500 hover:bg-twiggy-600 text-white text-xs font-semibold transition disabled:opacity-50"
+                  onClick={handleProceedToCheckout}
+                  className="w-full py-2.5 rounded-lg bg-twiggy-500 hover:bg-twiggy-600 text-white text-xs font-semibold transition disabled:opacity-50 shadow-sm"
                 >
-                  Review order
+                  {cartBusy ? "Preparing preview..." : "Proceed to Checkout"}
                 </button>
               )}
             </div>
           )}
         </div>
 
-        <div className="space-y-3">
+        <div ref={ordersRef} className="space-y-3">
           <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500 px-1">Recent Orders</h2>
           {orders.length === 0 ? (
             <div className="bg-white rounded-2xl border border-slate-200 p-4 text-xs text-slate-400">
               No orders placed yet.
             </div>
           ) : (
-            orders.slice(0, 5).map((o) => <OrderTracker key={o.order_id} order={o} onCancel={handleCancelOrder} />)
+            orders.slice(0, 5).map((o) => (
+              <div
+                key={o.order_id}
+                className={
+                  highlightedOrderId === o.order_id
+                    ? "rounded-xl ring-2 ring-emerald-400 transition"
+                    : ""
+                }
+              >
+                <OrderTracker order={o} onCancel={handleCancelOrder} />
+              </div>
+            ))
           )}
         </div>
       </div>
