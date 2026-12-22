@@ -248,11 +248,6 @@ def synthesize_wav(text: str) -> bytes | None:
     return buf.getvalue()
 
 
-def gemini_tts_available() -> bool:
-    """Disabled as primary per user request (local mesm-tts is primary)."""
-    return False
-
-
 def preferred_tts_engine() -> str:
     if mesm_tts_available():
         return "mesm-tts"

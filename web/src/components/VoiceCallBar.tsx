@@ -97,6 +97,8 @@ export function VoiceCallBar({
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const currentAudioRef = useRef<HTMLAudioElement | null>(null);
   const currentObjectUrlRef = useRef<string | null>(null);
+  const currentBufferSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const playbackCtxRef = useRef<AudioContext | null>(null);
   const cancelBrowserSpeechRef = useRef<(() => void) | null>(null);
   const speechCancelledRef = useRef(false);
   const fallbackFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -140,6 +142,16 @@ export function VoiceCallBar({
       cancelBrowserSpeechRef.current();
       cancelBrowserSpeechRef.current = null;
     }
+    if (currentBufferSourceRef.current) {
+      try {
+        currentBufferSourceRef.current.onended = null;
+        currentBufferSourceRef.current.stop();
+        currentBufferSourceRef.current.disconnect();
+      } catch {
+        // already stopped
+      }
+      currentBufferSourceRef.current = null;
+    }
     if (currentAudioRef.current) {
       currentAudioRef.current.onended = null;
       currentAudioRef.current.onerror = null;
@@ -168,7 +180,7 @@ export function VoiceCallBar({
 
   // Allow ChatView to stop active voice narration when clicking a chat Sound button
   useEffect(() => {
-    if (stopSignal > 0 && (currentAudioRef.current || cancelBrowserSpeechRef.current)) {
+    if (stopSignal > 0 && (currentBufferSourceRef.current || currentAudioRef.current || cancelBrowserSpeechRef.current)) {
       finishPlaybackAndReactivate();
     }
   }, [finishPlaybackAndReactivate, stopSignal]);
@@ -182,6 +194,10 @@ export function VoiceCallBar({
     if (processorRef.current) {
       processorRef.current.disconnect();
       processorRef.current = null;
+    }
+    if (playbackCtxRef.current && playbackCtxRef.current !== audioCtxRef.current) {
+      playbackCtxRef.current.close().catch(() => {});
+      playbackCtxRef.current = null;
     }
     if (audioCtxRef.current) {
       audioCtxRef.current.close().catch(() => {});
@@ -239,32 +255,57 @@ export function VoiceCallBar({
       if (evt.data instanceof ArrayBuffer) {
         clearFallbackTimer();
         stopPlayback();
-        const blob = new Blob([evt.data], { type: "audio/wav" });
+        // Copy bytes before decodeAudioData detaches the buffer
+        const wavCopy = evt.data.slice(0);
+        const blob = new Blob([wavCopy], { type: "audio/wav" });
         cbRef.current.onVoiceAudioBlob?.(blob);
-        const url = URL.createObjectURL(blob);
-        currentObjectUrlRef.current = url;
-        const audio = new Audio(url);
-        currentAudioRef.current = audio;
-
-        audio.onended = () => {
-          if (currentAudioRef.current !== audio) return;
-          finishPlaybackAndReactivate();
-        };
-        audio.onerror = () => {
-          if (currentAudioRef.current !== audio) return;
-          cbRef.current.onError("Audio playback failed for Genie's reply.");
-          finishPlaybackAndReactivate();
-        };
 
         setState("speaking");
         flushPendingEvents();
+
+        // Play via the already-unlocked AudioContext (bypasses Chrome autoplay block)
         try {
-          await audio.play();
+          let ctx = audioCtxRef.current || playbackCtxRef.current;
+          if (!ctx || ctx.state === "closed") {
+            ctx = new AudioContext();
+            playbackCtxRef.current = ctx;
+          }
+          if (ctx.state === "suspended") {
+            await ctx.resume();
+          }
+          const audioBuffer = await ctx.decodeAudioData(evt.data.slice(0));
+          const source = ctx.createBufferSource();
+          source.buffer = audioBuffer;
+          source.connect(ctx.destination);
+          currentBufferSourceRef.current = source;
+          source.onended = () => {
+            if (currentBufferSourceRef.current !== source) return;
+            currentBufferSourceRef.current = null;
+            finishPlaybackAndReactivate();
+          };
+          source.start(0);
+          return;
         } catch {
-          cbRef.current.onError("Browser blocked audio autoplay. Click the speaker icon on the message to play.");
-          finishPlaybackAndReactivate();
+          // Fallback to HTMLAudioElement if AudioContext decode/play fails
+          const url = URL.createObjectURL(blob);
+          currentObjectUrlRef.current = url;
+          const audio = new Audio(url);
+          currentAudioRef.current = audio;
+          audio.onended = () => {
+            if (currentAudioRef.current !== audio) return;
+            finishPlaybackAndReactivate();
+          };
+          audio.onerror = () => {
+            if (currentAudioRef.current !== audio) return;
+            finishPlaybackAndReactivate();
+          };
+          try {
+            await audio.play();
+          } catch {
+            finishPlaybackAndReactivate();
+          }
+          return;
         }
-        return;
       }
 
       let msg: any;
@@ -287,7 +328,7 @@ export function VoiceCallBar({
             setTurnLock(true);
             setState("speaking");
           } else if (msg.state === "listening") {
-            if (!currentAudioRef.current && !cancelBrowserSpeechRef.current) {
+            if (!currentBufferSourceRef.current && !currentAudioRef.current && !cancelBrowserSpeechRef.current) {
               setTurnLock(false);
               setState("listening");
             }
@@ -337,10 +378,10 @@ export function VoiceCallBar({
           }
           break;
         case "tts_end":
-          if (!currentAudioRef.current && !cancelBrowserSpeechRef.current) {
+          if (!currentBufferSourceRef.current && !currentAudioRef.current && !cancelBrowserSpeechRef.current) {
             clearFallbackTimer();
             fallbackFlushTimerRef.current = setTimeout(() => {
-              if (!closedRef.current && !currentAudioRef.current && pendingEventsRef.current.length > 0) {
+              if (!closedRef.current && !currentBufferSourceRef.current && !currentAudioRef.current && pendingEventsRef.current.length > 0) {
                 flushPendingEvents();
               }
             }, 300);

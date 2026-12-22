@@ -90,7 +90,6 @@ def voice_status():
         "stt_engine": "faster-whisper" if stt.stt_available() else "unavailable",
         "stt_model": stt._model_name,
         "tts_engine": tts.preferred_tts_engine(),
-        "gemini_tts_configured": tts.gemini_tts_available(),
         "piper_voice_path": str(tts.get_piper_voice_path()),
         "piper_model_present": tts.get_piper_voice_path().exists(),
     }
