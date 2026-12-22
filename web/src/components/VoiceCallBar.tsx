@@ -17,9 +17,9 @@ interface VoiceCallBarProps {
 }
 
 const TARGET_SAMPLE_RATE = 16000;
-const SPEECH_RMS_THRESHOLD = 0.018;
-const SILENCE_MS_TO_END = 1000;
-const MIN_SPEECH_MS = 280;
+const SPEECH_RMS_THRESHOLD = 0.01;
+const SILENCE_MS_TO_END = 950;
+const MIN_SPEECH_MS = 220;
 
 function downsampleToInt16(buffer: Float32Array, inputRate: number, targetRate: number): Int16Array {
   if (inputRate === targetRate) {
@@ -49,12 +49,6 @@ function downsampleToInt16(buffer: Float32Array, inputRate: number, targetRate: 
   return out;
 }
 
-function formatDuration(sec: number): string {
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-}
-
 export function VoiceCallBar({
   conversationId,
   stopSignal = 0,
@@ -67,12 +61,33 @@ export function VoiceCallBar({
   onError,
 }: VoiceCallBarProps) {
   const [state, setState] = useState<VoiceCallState>("connecting");
-  const [elapsed, setElapsed] = useState(0);
   const [muted, setMuted] = useState(false);
 
+  // Store callbacks in refs so the WebSocket + AudioContext effect never tears down on parent re-renders
+  const cbRef = useRef({
+    onUserTranscript,
+    onGenieEvent,
+    onVoiceAudioBlob,
+    onTurnLockChange,
+    onStateChange,
+    onEnd,
+    onError,
+  });
   useEffect(() => {
-    onStateChange?.(state);
-  }, [onStateChange, state]);
+    cbRef.current = {
+      onUserTranscript,
+      onGenieEvent,
+      onVoiceAudioBlob,
+      onTurnLockChange,
+      onStateChange,
+      onEnd,
+      onError,
+    };
+  });
+
+  useEffect(() => {
+    cbRef.current.onStateChange?.(state);
+  }, [state]);
 
   const wsRef = useRef<WebSocket | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -98,25 +113,22 @@ export function VoiceCallBar({
     }
   }, []);
 
-  const setTurnLock = useCallback(
-    (locked: boolean) => {
-      micLockedRef.current = locked;
-      if (locked) {
-        inSpeechRef.current = false;
-      }
-      onTurnLockChange(locked);
-    },
-    [onTurnLockChange]
-  );
+  const setTurnLock = useCallback((locked: boolean) => {
+    micLockedRef.current = locked;
+    if (locked) {
+      inSpeechRef.current = false;
+    }
+    cbRef.current.onTurnLockChange(locked);
+  }, []);
 
   const flushPendingEvents = useCallback(() => {
     clearFallbackTimer();
     const events = pendingEventsRef.current;
     pendingEventsRef.current = [];
     for (const ev of events) {
-      onGenieEvent(ev.event, ev.data);
+      cbRef.current.onGenieEvent(ev.event, ev.data);
     }
-  }, [clearFallbackTimer, onGenieEvent]);
+  }, [clearFallbackTimer]);
 
   const stopPlayback = useCallback(() => {
     clearFallbackTimer();
@@ -151,7 +163,7 @@ export function VoiceCallBar({
     }
   }, [flushPendingEvents, setTurnLock, stopPlayback]);
 
-  // Allow ChatView to stop active voice narration when the user clicks a chat Sound button
+  // Allow ChatView to stop active voice narration when clicking a chat Sound button
   useEffect(() => {
     if (stopSignal > 0 && (currentAudioRef.current || cancelBrowserSpeechRef.current)) {
       finishPlaybackAndReactivate();
@@ -198,13 +210,8 @@ export function VoiceCallBar({
 
   const handleEnd = useCallback(() => {
     cleanup();
-    onEnd();
-  }, [cleanup, onEnd]);
-
-  useEffect(() => {
-    const timer = setInterval(() => setElapsed((e) => e + 1), 1000);
-    return () => clearInterval(timer);
-  }, []);
+    cbRef.current.onEnd();
+  }, [cleanup]);
 
   useEffect(() => {
     closedRef.current = false;
@@ -219,8 +226,7 @@ export function VoiceCallBar({
         clearFallbackTimer();
         stopPlayback();
         const blob = new Blob([evt.data], { type: "audio/wav" });
-        // Share WAV blob with ChatView so replaying the reply uses client cache
-        onVoiceAudioBlob?.(blob);
+        cbRef.current.onVoiceAudioBlob?.(blob);
         const url = URL.createObjectURL(blob);
         currentObjectUrlRef.current = url;
         const audio = new Audio(url);
@@ -232,7 +238,7 @@ export function VoiceCallBar({
         };
         audio.onerror = () => {
           if (currentAudioRef.current !== audio) return;
-          onError("Audio playback failed for Genie's reply.");
+          cbRef.current.onError("Audio playback failed for Genie's reply.");
           finishPlaybackAndReactivate();
         };
 
@@ -241,7 +247,7 @@ export function VoiceCallBar({
         try {
           await audio.play();
         } catch {
-          onError("Browser blocked audio autoplay. Click the speaker icon on the message to play.");
+          cbRef.current.onError("Browser blocked audio autoplay. Click the speaker icon on the message to play.");
           finishPlaybackAndReactivate();
         }
         return;
@@ -275,16 +281,14 @@ export function VoiceCallBar({
           break;
         case "transcript":
           if (msg.role === "user" && msg.text) {
-            onUserTranscript(msg.text);
+            cbRef.current.onUserTranscript(msg.text);
           }
           break;
         case "genie_event":
-          // State-mutation events (cart/preview/order_status/tool_*) apply immediately;
-          // token & done buffer briefly until TTS audio begins.
           if (msg.event === "token" || msg.event === "done") {
             pendingEventsRef.current.push({ event: msg.event, data: msg.data });
           } else {
-            onGenieEvent(msg.event, msg.data);
+            cbRef.current.onGenieEvent(msg.event, msg.data);
           }
           break;
         case "tts_start":
@@ -319,7 +323,7 @@ export function VoiceCallBar({
           break;
         case "error":
           flushPendingEvents();
-          onError(msg.message || "Voice error");
+          cbRef.current.onError(msg.message || "Voice error");
           break;
       }
     };
@@ -327,14 +331,14 @@ export function VoiceCallBar({
     ws.onerror = () => {
       setState("error");
       setTurnLock(false);
-      onError("Could not connect voice call.");
+      cbRef.current.onError("Could not connect voice call.");
     };
 
     ws.onclose = (evt) => {
       setTurnLock(false);
       if (!closedRef.current && evt.code === 4401) {
-        onError("Please log in again to start a voice call.");
-        onEnd();
+        cbRef.current.onError("Please log in again to start voice mode.");
+        cbRef.current.onEnd();
       }
     };
 
@@ -354,7 +358,7 @@ export function VoiceCallBar({
         streamRef.current = stream;
         const audioCtx = new AudioContext();
         if (audioCtx.state === "suspended") {
-          audioCtx.resume().catch(() => {});
+          await audioCtx.resume().catch(() => {});
         }
         audioCtxRef.current = audioCtx;
         const source = audioCtx.createMediaStreamSource(stream);
@@ -400,7 +404,7 @@ export function VoiceCallBar({
         source.connect(processor);
         processor.connect(audioCtx.destination);
       } catch (err) {
-        onError(
+        cbRef.current.onError(
           err instanceof Error
             ? `Microphone access failed: ${err.message}`
             : "Could not access microphone."
@@ -412,21 +416,9 @@ export function VoiceCallBar({
     return () => {
       cleanup();
     };
-  }, [
-    cleanup,
-    clearFallbackTimer,
-    conversationId,
-    finishPlaybackAndReactivate,
-    flushPendingEvents,
-    handleEnd,
-    onEnd,
-    onError,
-    onGenieEvent,
-    onUserTranscript,
-    onVoiceAudioBlob,
-    setTurnLock,
-    stopPlayback,
-  ]);
+    // Only re-open the WebSocket if the conversation ID changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conversationId]);
 
   return (
     <div className="px-4 py-2.5 bg-gradient-to-r from-twiggy-600 to-orange-500 text-white flex flex-wrap items-center justify-between gap-2 shadow-sm">
@@ -453,7 +445,6 @@ export function VoiceCallBar({
               ? "Connection error"
               : "Listening..."}
           </span>
-          <span className="font-mono text-orange-100">{formatDuration(elapsed)}</span>
         </div>
       </div>
 
