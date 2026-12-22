@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -8,6 +8,7 @@ import {
   Clock,
   Flame,
   Minus,
+  Phone,
   Plus,
   Send,
   ShoppingBag,
@@ -18,6 +19,7 @@ import { ApiError, api, streamChat } from "../api";
 import type { Cart, ChatMessage, Order, PreviewOrder, Profile, ToolTraceItem } from "../types";
 import { OrderTracker } from "./OrderTracker";
 import { SafeMarkdown } from "./SafeMarkdown";
+import { VoiceCallBar } from "./VoiceCallBar";
 
 interface DishOption {
   id: string;
@@ -311,6 +313,10 @@ export function ChatView({ profile }: { profile: Profile }) {
   const [highValueAckStep, setHighValueAckStep] = useState(false);
   const [lastPlacedOrder, setLastPlacedOrder] = useState<Order | null>(null);
   const [highlightedOrderId, setHighlightedOrderId] = useState<string | null>(null);
+  const [inCall, setInCall] = useState(false);
+  const voiceAsstIdRef = useRef<string | null>(null);
+  const voiceTraceRef = useRef<ToolTraceItem[]>([]);
+  const voiceTextRef = useRef<string>("");
   const endRef = useRef<HTMLDivElement>(null);
   const ordersRef = useRef<HTMLDivElement>(null);
 
@@ -565,7 +571,94 @@ export function ChatView({ profile }: { profile: Profile }) {
     }
   };
 
+  const handleVoiceTranscript = useCallback((text: string) => {
+    const asstId = `va-${Date.now()}`;
+    voiceAsstIdRef.current = asstId;
+    voiceTraceRef.current = [];
+    voiceTextRef.current = "";
+    setMessages((prev) => [
+      ...prev,
+      { id: `vu-${Date.now()}`, role: "user", content: text },
+      { id: asstId, role: "assistant", content: "", tool_trace: [] },
+    ]);
+  }, []);
+
+  const handleVoiceGenieEvent = useCallback((eventName: string, data: any) => {
+    const asstId = voiceAsstIdRef.current;
+    switch (eventName) {
+      case "token":
+        if (!asstId) return;
+        voiceTextRef.current += data?.text ?? "";
+        setMessages((prev) =>
+          prev.map((m) => (m.id === asstId ? { ...m, content: voiceTextRef.current } : m))
+        );
+        break;
+      case "tool_start":
+        if (!asstId) return;
+        voiceTraceRef.current = [
+          ...voiceTraceRef.current,
+          { name: data?.name ?? "", arguments: data?.arguments ?? {} },
+        ];
+        setMessages((prev) =>
+          prev.map((m) => (m.id === asstId ? { ...m, tool_trace: [...voiceTraceRef.current] } : m))
+        );
+        break;
+      case "tool_result": {
+        if (!asstId) return;
+        const trace = [...voiceTraceRef.current];
+        const idx = [...trace].reverse().findIndex((t) => t.name === data?.name && t.ok === undefined);
+        if (idx !== -1) {
+          const realIdx = trace.length - 1 - idx;
+          trace[realIdx] = { ...trace[realIdx], ok: data?.ok, result: data?.result };
+        } else {
+          trace.push({ name: data?.name ?? "", arguments: {}, ok: data?.ok, result: data?.result });
+        }
+        voiceTraceRef.current = trace;
+        setMessages((prev) =>
+          prev.map((m) => (m.id === asstId ? { ...m, tool_trace: [...trace] } : m))
+        );
+        break;
+      }
+      case "cart":
+        if (data && Array.isArray(data.items)) setCart(data as Cart);
+        break;
+      case "preview":
+        if (data && typeof data === "object" && data.confirmation_id && Array.isArray(data.items)) {
+          setPreview(data as PreviewOrder);
+        } else {
+          setPreview(null);
+        }
+        break;
+      case "order_status":
+        if (data && Array.isArray(data.timeline) && Array.isArray(data.items)) {
+          setOrders((prev) => [data as Order, ...prev.filter((x) => x.order_id !== data.order_id)]);
+        } else {
+          api.listOrders().then(setOrders).catch(() => {});
+        }
+        break;
+      case "error":
+        setError(data?.message ?? "Voice error");
+        break;
+      case "done":
+        if (typeof data?.conversation_id === "string") {
+          setConversationId(data.conversation_id);
+        }
+        if (asstId) {
+          setMessages((prev) =>
+            prev.map((m) => (m.id === asstId ? { ...m, meta: data } : m))
+          );
+        }
+        api.getCart().then(setCart).catch(() => {});
+        api.listOrders().then(setOrders).catch(() => {});
+        break;
+    }
+  }, []);
+
+  const handleVoiceEnd = useCallback(() => setInCall(false), []);
+  const handleVoiceError = useCallback((msg: string) => setError(msg), []);
+
   const newChat = () => {
+    setInCall(false);
     setConversationId(null);
     setMessages([]);
     setPreview(null);
@@ -589,14 +682,39 @@ export function ChatView({ profile }: { profile: Profile }) {
               </span>
             )}
           </div>
-          <button
-            type="button"
-            onClick={newChat}
-            className="text-xs text-slate-500 hover:text-slate-900 font-medium"
-          >
-            New chat
-          </button>
+          <div className="flex items-center gap-2">
+            {!inCall && (
+              <button
+                type="button"
+                onClick={() => {
+                  setError(null);
+                  setInCall(true);
+                }}
+                className="px-3 py-1.5 rounded-lg bg-twiggy-500 hover:bg-twiggy-600 text-white text-xs font-semibold flex items-center gap-1.5 transition shadow-sm"
+              >
+                <Phone className="w-3.5 h-3.5" />
+                Call Genie
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={newChat}
+              className="text-xs text-slate-500 hover:text-slate-900 font-medium"
+            >
+              New chat
+            </button>
+          </div>
         </div>
+
+        {inCall && (
+          <VoiceCallBar
+            conversationId={conversationId}
+            onUserTranscript={handleVoiceTranscript}
+            onGenieEvent={handleVoiceGenieEvent}
+            onEnd={handleVoiceEnd}
+            onError={handleVoiceError}
+          />
+        )}
 
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
           {messages.length === 0 && (

@@ -14,6 +14,7 @@ from backend.app.config import ROOT_DIR, get_settings
 from backend.app.db import init_db
 from backend.app.genie.routes import router as genie_router
 from backend.app.mcp_server.server import build_mcp_app, create_mcp_server
+from backend.app.voice.routes import router as voice_router
 
 WEB_DIST_DIR = ROOT_DIR / "web" / "dist"
 
@@ -51,6 +52,7 @@ def create_app() -> FastAPI:
     app.include_router(auth_router)
     app.include_router(commerce_router)
     app.include_router(genie_router)
+    app.include_router(voice_router)
 
     # Serve built React static assets when present
     assets_dir = WEB_DIST_DIR / "assets"

@@ -11,3 +11,5 @@ openai>=1.50,<3
 pytest>=8.3,<10
 pytest-asyncio>=0.24,<2
 tzdata>=2024.1
+faster-whisper>=1.1,<2
+piper-tts>=1.2,<2

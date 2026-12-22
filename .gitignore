@@ -15,5 +15,6 @@ htmlcov/
 *.egg-info/
 dist/
 build/
+models/
 .DS_Store
 Thumbs.db
