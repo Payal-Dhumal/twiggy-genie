@@ -1,0 +1,384 @@
+"""Hand-written Genie agent loop (no agent framework).
+
+IMPORTANT: This module MUST NOT import from backend.app.commerce.
+All commerce operations go strictly through /mcp via MCPToolClient.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import AsyncIterator
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from backend.app.clock import now_utc
+from backend.app.genie.constraints import (
+    extract_constraints,
+    is_clear_no,
+    is_clear_yes,
+    merge_allergens,
+    strictest_diet,
+)
+from backend.app.genie.llm import LLMClient, OpenAICompatibleLLM, estimate_cost_usd
+from backend.app.genie.mcp_client import MCPToolClient
+from backend.app.genie.models import GenieConversation, GenieMessage
+from backend.app.genie.prompts import build_system_prompt
+
+MAX_TOOL_CALLS = 8
+FORBIDDEN_LLM_TOOLS = {"place_order"}
+
+
+def _sse(event: str, payload: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _mcp_tools_to_openai_schema(mcp_tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    schemas: list[dict[str, Any]] = []
+    for t in mcp_tools:
+        name = t.get("name", "")
+        if not name or name in FORBIDDEN_LLM_TOOLS:
+            continue
+        params = t.get("inputSchema") or {"type": "object", "properties": {}}
+        schemas.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": t.get("description", ""),
+                    "parameters": params,
+                },
+            }
+        )
+    return schemas
+
+
+def _inject_constraints(
+    tool_name: str,
+    arguments: dict[str, Any],
+    *,
+    session_allergens: list[str],
+    session_diet: str | None,
+) -> dict[str, Any]:
+    """Deterministically enforce session constraints on every tool call.
+
+    The LLM can tighten constraints, never remove them.
+    """
+    args = dict(arguments or {})
+    if tool_name in ("search_restaurants", "get_menu", "add_to_cart"):
+        existing = args.get("exclude_allergens") or []
+        if isinstance(existing, str):
+            existing = [existing]
+        merged = merge_allergens(existing, session_allergens)
+        if merged:
+            args["exclude_allergens"] = merged
+    if tool_name == "search_restaurants" and session_diet in ("veg", "jain"):
+        args["veg_only"] = True
+    if tool_name == "add_to_cart" and session_diet:
+        args["diet_override"] = strictest_diet(args.get("diet_override"), session_diet)
+    return args
+
+
+def get_or_create_conversation(
+    db: Session,
+    user_id: str,
+    conversation_id: str | None = None,
+) -> GenieConversation:
+    if conversation_id:
+        conv = db.get(GenieConversation, conversation_id)
+        if conv is not None and conv.user_id == user_id:
+            return conv
+    conv = GenieConversation(
+        user_id=user_id,
+        title="New order chat",
+        extra_excluded_allergens_json=[],
+        diet_override=None,
+        created_at=now_utc(),
+        updated_at=now_utc(),
+    )
+    db.add(conv)
+    db.commit()
+    db.refresh(conv)
+    return conv
+
+
+async def run_genie_turn(
+    *,
+    db: Session,
+    user_id: str,
+    message: str,
+    conversation_id: str | None,
+    mcp_client: MCPToolClient,
+    llm_client: LLMClient | None = None,
+    profile_city: str = "Bengaluru",
+    profile_diet: str = "nonveg",
+    profile_allergens: list[str] | None = None,
+    profile_budget: int | None = None,
+    confirm_button: bool = False,
+    cancel_preview: bool = False,
+) -> AsyncIterator[str]:
+    """Run one turn of Genie and yield SSE-formatted event strings."""
+    t_start = time.monotonic()
+    conv = get_or_create_conversation(db, user_id, conversation_id)
+    if conv.title == "New order chat" and message.strip():
+        conv.title = message.strip()[:60]
+
+    # Store user message
+    user_msg = GenieMessage(
+        conversation_id=conv.id,
+        role="user",
+        content=message,
+        tool_trace_json=[],
+        meta_json={},
+        created_at=now_utc(),
+    )
+    db.add(user_msg)
+    db.commit()
+
+    tool_trace: list[dict[str, Any]] = []
+    total_input_tokens = 0
+    total_output_tokens = 0
+    tool_call_count = 0
+
+    def _finish_assistant(reply_text: str) -> str:
+        latency_ms = int((time.monotonic() - t_start) * 1000)
+        cost_usd = estimate_cost_usd(total_input_tokens, total_output_tokens)
+        meta = {
+            "conversation_id": conv.id,
+            "tool_calls": tool_call_count,
+            "input_tokens": total_input_tokens,
+            "output_tokens": total_output_tokens,
+            "cost_usd": cost_usd,
+            "latency_ms": latency_ms,
+        }
+        asst_msg = GenieMessage(
+            conversation_id=conv.id,
+            role="assistant",
+            content=reply_text,
+            tool_trace_json=tool_trace,
+            meta_json=meta,
+            created_at=now_utc(),
+        )
+        conv.updated_at = now_utc()
+        db.add(asst_msg)
+        db.commit()
+        return _sse("done", meta)
+
+    # 1. Deterministic constraint extraction (monotonically tighten)
+    extracted = extract_constraints(message)
+    if extracted.allergens:
+        conv.extra_excluded_allergens_json = merge_allergens(
+            conv.extra_excluded_allergens_json, extracted.allergens
+        )
+    if extracted.diet:
+        conv.diet_override = strictest_diet(conv.diet_override, extracted.diet)
+    if extracted.max_price is not None:
+        conv.max_price = extracted.max_price
+    if extracted.max_eta_minutes is not None:
+        conv.max_eta_minutes = extracted.max_eta_minutes
+    db.commit()
+
+    session_allergens = merge_allergens(profile_allergens or [], conv.extra_excluded_allergens_json)
+    session_diet = strictest_diet(profile_diet, conv.diet_override) or "nonveg"
+
+    # Handle explicit cancel preview
+    if cancel_preview or (conv.pending_confirmation_id and is_clear_no(message)):
+        conv.pending_confirmation_id = None
+        conv.pending_total = None
+        conv.pending_needs_high_value_ack = False
+        conv.pending_high_value_confirmed_once = False
+        db.commit()
+        reply = "Okay, I cancelled that order preview. Your cart is still saved if you'd like to make changes."
+        yield _sse("preview", {})
+        yield _sse("token", {"text": reply})
+        yield _finish_assistant(reply)
+        return
+
+    # 2. If a preview is pending and the WHOLE message is a clear yes (or Confirm button clicked)
+    if conv.pending_confirmation_id and (confirm_button or is_clear_yes(message)):
+        conf_id = conv.pending_confirmation_id
+        pending_total = conv.pending_total or 0
+
+        # High-value orders (> 2000) require a SECOND explicit acknowledgement in Genie
+        if conv.pending_needs_high_value_ack and not conv.pending_high_value_confirmed_once:
+            conv.pending_high_value_confirmed_once = True
+            db.commit()
+            reply = (
+                f"This is a high-value order of ₹{pending_total} (above ₹2,000). "
+                f"Please reply 'yes' or click Confirm once more to place your order for ₹{pending_total}."
+            )
+            yield _sse("token", {"text": reply})
+            yield _finish_assistant(reply)
+            return
+
+        place_args: dict[str, Any] = {"confirmation_id": conf_id}
+        if conv.pending_needs_high_value_ack:
+            place_args["acknowledged_total"] = pending_total
+
+        tool_call_count += 1
+        yield _sse("tool_start", {"name": "place_order", "arguments": place_args})
+        res = await mcp_client.call_tool("place_order", place_args)
+        yield _sse("tool_result", {"name": "place_order", "ok": res["ok"], "result": res.get("data") or res.get("error")})
+        tool_trace.append({"name": "place_order", "arguments": place_args, "ok": res["ok"], "result": res.get("data") or res.get("error")})
+
+        # Clear pending preview regardless of outcome
+        conv.pending_confirmation_id = None
+        conv.pending_total = None
+        conv.pending_needs_high_value_ack = False
+        conv.pending_high_value_confirmed_once = False
+        db.commit()
+
+        if res["ok"]:
+            order_data = res["data"]
+            reply = (
+                f"Order placed! #{order_data['order_id'][:8]} from {order_data['restaurant_name']} "
+                f"for ₹{order_data['total']}. Estimated delivery: {order_data['eta_minutes']} mins."
+            )
+            yield _sse("preview", {})
+            yield _sse("order_status", order_data)
+            # Refresh cart (now empty)
+            cart_res = await mcp_client.call_tool("view_cart", {})
+            if cart_res["ok"]:
+                yield _sse("cart", cart_res["data"])
+            yield _sse("token", {"text": reply})
+            yield _finish_assistant(reply)
+            return
+        else:
+            err = res.get("error") or {}
+            msg = err.get("message", "Could not place order.")
+            reply = f"I couldn't place your order: {msg}"
+            yield _sse("preview", {})
+            yield _sse("error", {"code": err.get("code", "ORDER_ERROR"), "message": msg})
+            yield _sse("token", {"text": reply})
+            yield _finish_assistant(reply)
+            return
+
+    # 3. Any other message drops the pending preview ("Yes, but make it two" is a change!)
+    if conv.pending_confirmation_id:
+        conv.pending_confirmation_id = None
+        conv.pending_total = None
+        conv.pending_needs_high_value_ack = False
+        conv.pending_high_value_confirmed_once = False
+        db.commit()
+        yield _sse("preview", {})
+
+    # Fetch current MCP tools and cart state
+    mcp_tools = await mcp_client.list_tools()
+    openai_tools = _mcp_tools_to_openai_schema(mcp_tools)
+    cart_res = await mcp_client.call_tool("view_cart", {})
+    cart_data = cart_res["data"] if cart_res["ok"] else None
+    if cart_data:
+        yield _sse("cart", cart_data)
+
+    # Build message history for LLM
+    sys_prompt = build_system_prompt(
+        city=profile_city,
+        effective_diet=session_diet,
+        effective_allergens=session_allergens,
+        budget=conv.max_price if conv.max_price is not None else profile_budget,
+        cart_summary=cart_data,
+    )
+    llm_messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
+    recent_msgs = conv.messages[-16:]
+    for m in recent_msgs:
+        llm_messages.append({"role": m.role, "content": m.content})
+
+    llm = llm_client or OpenAICompatibleLLM()
+    preview_shown_this_turn = False
+    final_text = ""
+
+    # 4. Hand-written tool-calling loop (max 8 tool calls)
+    for _step in range(MAX_TOOL_CALLS + 1):
+        resp = await llm.complete(llm_messages, openai_tools)
+        total_input_tokens += resp.input_tokens
+        total_output_tokens += resp.output_tokens
+
+        if not resp.tool_calls:
+            final_text = resp.content or ""
+            break
+
+        # Append assistant message with tool calls
+        llm_messages.append(
+            {
+                "role": "assistant",
+                "content": resp.content or None,
+                "tool_calls": [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {"name": tc.name, "arguments": json.dumps(tc.arguments)},
+                    }
+                    for tc in resp.tool_calls
+                ],
+            }
+        )
+
+        for tc in resp.tool_calls:
+            if tool_call_count >= MAX_TOOL_CALLS:
+                final_text = resp.content or "I reached the maximum number of tool calls for this turn. Please let me know how you'd like to proceed."
+                break
+
+            # HARD GUARD: LLM is NEVER allowed to call place_order
+            if tc.name in FORBIDDEN_LLM_TOOLS:
+                blocked_payload = {
+                    "code": "FORBIDDEN_TOOL",
+                    "message": "place_order cannot be called by the assistant. Call preview_order instead and wait for user confirmation.",
+                }
+                tool_trace.append({"name": tc.name, "arguments": tc.arguments, "ok": False, "result": blocked_payload})
+                yield _sse("tool_start", {"name": tc.name, "arguments": tc.arguments})
+                yield _sse("tool_result", {"name": tc.name, "ok": False, "result": blocked_payload})
+                llm_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": json.dumps(blocked_payload),
+                    }
+                )
+                continue
+
+            safe_args = _inject_constraints(
+                tc.name,
+                tc.arguments,
+                session_allergens=session_allergens,
+                session_diet=session_diet,
+            )
+            tool_call_count += 1
+            yield _sse("tool_start", {"name": tc.name, "arguments": safe_args})
+            res = await mcp_client.call_tool(tc.name, safe_args)
+            payload = res.get("data") if res["ok"] else res.get("error")
+            tool_trace.append({"name": tc.name, "arguments": safe_args, "ok": res["ok"], "result": payload})
+            yield _sse("tool_result", {"name": tc.name, "ok": res["ok"], "result": payload})
+
+            if res["ok"] and tc.name in ("add_to_cart", "view_cart"):
+                yield _sse("cart", res["data"])
+
+            if res["ok"] and tc.name == "preview_order":
+                preview_data = res["data"]
+                conv.pending_confirmation_id = preview_data["confirmation_id"]
+                conv.pending_total = int(preview_data["total"])
+                conv.pending_needs_high_value_ack = bool(preview_data.get("needs_high_value_ack", False))
+                conv.pending_high_value_confirmed_once = False
+                db.commit()
+                preview_shown_this_turn = True
+                yield _sse("preview", preview_data)
+
+            llm_messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": json.dumps(payload, ensure_ascii=False),
+                }
+            )
+        else:
+            continue
+        break
+
+    if not final_text:
+        if preview_shown_this_turn:
+            final_text = f"I've prepared your order preview for ₹{conv.pending_total}. Please confirm to place the order."
+        else:
+            final_text = "I'm ready to help you order. What would you like to eat?"
+
+    yield _sse("token", {"text": final_text})
+    yield _finish_assistant(final_text)

@@ -1,0 +1,93 @@
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from backend.app.auth.routes import router as auth_router
+from backend.app.commerce.routes import router as commerce_router
+from backend.app.config import ROOT_DIR, get_settings
+from backend.app.db import init_db
+from backend.app.genie.routes import router as genie_router
+from backend.app.mcp_server.server import build_mcp_app, create_mcp_server
+
+WEB_DIST_DIR = ROOT_DIR / "web" / "dist"
+
+
+def create_app() -> FastAPI:
+    mcp_server = create_mcp_server()
+    mcp_app = build_mcp_app(mcp_server)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        init_db()
+        async with mcp_server.session_manager.run():
+            yield
+
+    app = FastAPI(
+        title="Twiggy Genie API",
+        version="1.0.0",
+        lifespan=lifespan,
+    )
+
+    settings = get_settings()
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[settings.public_base_url, "http://localhost:5173", "http://127.0.0.1:5173"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/health")
+    def health():
+        return {"status": "ok"}
+
+    # Declare API routes first
+    app.include_router(auth_router)
+    app.include_router(commerce_router)
+    app.include_router(genie_router)
+
+    # Serve built React static assets when present
+    assets_dir = WEB_DIST_DIR / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    # Serve SPA root & known client-side pages (avoiding catch-all that would swallow GET /mcp)
+    def _serve_index():
+        index_file = WEB_DIST_DIR / "index.html"
+        if index_file.exists():
+            return FileResponse(str(index_file))
+        raise HTTPException(status_code=404, detail="Web UI not built. Run npm run build in web/.")
+
+    @app.get("/")
+    def spa_root():
+        return _serve_index()
+
+    @app.get("/login")
+    def spa_login():
+        return _serve_index()
+
+    @app.get("/signup")
+    def spa_signup():
+        return _serve_index()
+
+    @app.get("/profile")
+    def spa_profile():
+        return _serve_index()
+
+    @app.get("/chat")
+    def spa_chat():
+        return _serve_index()
+
+    # Mount MCP Streamable HTTP app LAST at "/" so /mcp matches EXACTLY with no redirect to /mcp/
+    app.mount("/", mcp_app)
+
+    return app
+
+
+app = create_app()
