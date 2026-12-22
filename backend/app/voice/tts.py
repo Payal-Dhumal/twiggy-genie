@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import logging
 import os
 import re
 import threading
 import wave
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +23,11 @@ logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 _voice: Any | None = None
 _checked_path: str | None = None
+
+# Bounded in-memory TTS cache (max 64 entries) to avoid duplicate Gemini TTS API calls
+_tts_cache_lock = threading.Lock()
+_tts_cache: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
+_TTS_CACHE_MAX = 64
 
 DEFAULT_VOICE_PATH = ROOT_DIR / "models" / "piper" / "en_US-lessac-medium.onnx"
 DEFAULT_GEMINI_TTS_KEY_FILE = ROOT_DIR / "gemini_tts_key.txt"
@@ -175,18 +182,38 @@ def preferred_tts_engine() -> str:
 
 
 def synthesize_with_fallback(text: str) -> tuple[bytes | None, str]:
-    """Try Gemini TTS -> Piper TTS -> browser speechSynthesis fallback."""
-    if gemini_tts_available():
-        wav = synthesize_gemini_wav(text)
-        if wav:
-            return wav, "gemini"
+    """Try cache -> Gemini TTS -> Piper TTS -> browser speechSynthesis fallback."""
+    spoken = clean_text_for_speech(text)
+    if not spoken:
+        return None, "browser"
 
-    if piper_available():
+    cache_key = hashlib.sha256(f"{GEMINI_TTS_MODEL}:{GEMINI_TTS_VOICE}:{spoken}".encode("utf-8")).hexdigest()
+    with _tts_cache_lock:
+        cached = _tts_cache.get(cache_key)
+        if cached is not None:
+            _tts_cache.move_to_end(cache_key)
+            logger.info("TTS cache HIT (bytes=%d, engine=%s)", len(cached[0]), cached[1])
+            return cached
+
+    result: tuple[bytes | None, str] = (None, "browser")
+    if gemini_tts_available():
+        wav = synthesize_gemini_wav(spoken)
+        if wav:
+            result = (wav, "gemini")
+
+    if result[0] is None and piper_available():
         try:
-            wav = synthesize_wav(text)
+            wav = synthesize_wav(spoken)
             if wav:
-                return wav, "piper"
+                result = (wav, "piper")
         except Exception:
             pass
 
-    return None, "browser"
+    if result[0] is not None:
+        with _tts_cache_lock:
+            _tts_cache[cache_key] = result
+            _tts_cache.move_to_end(cache_key)
+            while len(_tts_cache) > _TTS_CACHE_MAX:
+                _tts_cache.popitem(last=False)
+
+    return result

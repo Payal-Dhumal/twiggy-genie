@@ -16,9 +16,10 @@ import logging
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, Response, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, Field
 
-from backend.app.auth.dependencies import SESSION_COOKIE_NAME
+from backend.app.auth.dependencies import SESSION_COOKIE_NAME, get_current_user
 from backend.app.auth.service import issue_token, resolve_user_by_token
 from backend.app.config import get_settings
 from backend.app.db import SessionLocal
@@ -60,6 +61,19 @@ def _parse_sse_chunk(chunk: str) -> tuple[str, dict[str, Any]] | None:
         return event_name, json.loads("\n".join(data_lines))
     except json.JSONDecodeError:
         return None
+
+
+class SpeakRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+
+
+@router.post("/speak")
+async def speak_text(payload: SpeakRequest, _user=Depends(get_current_user)):
+    """Synthesize (or serve from cache) WAV audio for a chat message reply."""
+    spoken_wav, _engine = await asyncio.to_thread(tts.synthesize_with_fallback, payload.text)
+    if spoken_wav:
+        return Response(content=spoken_wav, media_type="audio/wav")
+    return Response(status_code=204)
 
 
 @router.get("/status")

@@ -7,13 +7,16 @@ import {
   ChevronRight,
   Clock,
   Flame,
+  Loader2,
   Mic,
   Minus,
   Plus,
   Send,
   ShoppingBag,
   Sparkles,
+  Square,
   Trash2,
+  Volume2,
 } from "lucide-react";
 import { ApiError, api, streamChat } from "../api";
 import type { Cart, ChatMessage, Order, PreviewOrder, Profile, ToolTraceItem } from "../types";
@@ -317,6 +320,10 @@ export function ChatView({ profile }: { profile: Profile }) {
   const [inCall, setInCall] = useState(false);
   const [voiceTurnLocked, setVoiceTurnLocked] = useState(false);
   const [voiceState, setVoiceState] = useState<VoiceCallState>("connecting");
+  const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
+  const [loadingAudioMsgId, setLoadingAudioMsgId] = useState<string | null>(null);
+  const audioCacheRef = useRef<Map<string, string>>(new Map());
+  const dictateAudioRef = useRef<HTMLAudioElement | null>(null);
   const voiceAsstIdRef = useRef<string | null>(null);
   const voiceTraceRef = useRef<ToolTraceItem[]>([]);
   const voiceTextRef = useRef<string>("");
@@ -659,6 +666,91 @@ export function ChatView({ profile }: { profile: Profile }) {
     }
   }, []);
 
+  const stopDictation = useCallback(() => {
+    if (dictateAudioRef.current) {
+      dictateAudioRef.current.pause();
+      dictateAudioRef.current.currentTime = 0;
+      dictateAudioRef.current = null;
+    }
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    setSpeakingMsgId(null);
+    setLoadingAudioMsgId(null);
+  }, []);
+
+  const handleDictateMessage = useCallback(
+    async (msgId: string, text: string) => {
+      if (!text.trim()) return;
+      if (speakingMsgId === msgId || loadingAudioMsgId === msgId) {
+        stopDictation();
+        return;
+      }
+      stopDictation();
+
+      // Use cached audio URL if already synthesized (zero extra Gemini TTS call)
+      const cachedUrl = audioCacheRef.current.get(msgId);
+      if (cachedUrl) {
+        const audio = new Audio(cachedUrl);
+        dictateAudioRef.current = audio;
+        setSpeakingMsgId(msgId);
+        audio.onended = () => setSpeakingMsgId(null);
+        audio.onerror = () => setSpeakingMsgId(null);
+        try {
+          await audio.play();
+        } catch {
+          setSpeakingMsgId(null);
+        }
+        return;
+      }
+
+      setLoadingAudioMsgId(msgId);
+      try {
+        const res = await fetch("/api/voice/speak", {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }),
+        });
+        if (res.status === 200) {
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          audioCacheRef.current.set(msgId, url);
+          const audio = new Audio(url);
+          dictateAudioRef.current = audio;
+          setLoadingAudioMsgId(null);
+          setSpeakingMsgId(msgId);
+          audio.onended = () => setSpeakingMsgId(null);
+          audio.onerror = () => setSpeakingMsgId(null);
+          await audio.play();
+          return;
+        }
+      } catch {
+        // Fall through to browser speechSynthesis
+      }
+
+      // Fallback: browser speechSynthesis
+      setLoadingAudioMsgId(null);
+      if ("speechSynthesis" in window) {
+        const utter = new SpeechSynthesisUtterance(text.replace(/[*#`]/g, ""));
+        utter.rate = 1.05;
+        setSpeakingMsgId(msgId);
+        utter.onend = () => setSpeakingMsgId(null);
+        utter.onerror = () => setSpeakingMsgId(null);
+        window.speechSynthesis.speak(utter);
+      }
+    },
+    [loadingAudioMsgId, speakingMsgId, stopDictation]
+  );
+
+  useEffect(() => {
+    return () => {
+      stopDictation();
+      audioCacheRef.current.forEach((url) => URL.revokeObjectURL(url));
+      audioCacheRef.current.clear();
+    };
+  }, [stopDictation]);
+
   const handleVoiceEnd = useCallback(() => {
     setInCall(false);
     setVoiceTurnLocked(false);
@@ -773,10 +865,32 @@ export function ChatView({ profile }: { profile: Profile }) {
                     />
                   )}
                   {m.role === "assistant" && m.tool_trace && <ToolTraceBlock trace={m.tool_trace} />}
-                  {m.role === "assistant" && m.meta?.tool_calls !== undefined && (
-                    <div className="mt-1.5 text-[10px] text-slate-400">
-                      {m.meta.tool_calls} tools · {m.meta.latency_ms ?? 0}ms
-                      {m.meta.cost_usd ? ` · $${m.meta.cost_usd.toFixed(5)}` : ""}
+                  {m.role === "assistant" && (displayText || m.content) && (
+                    <div className="mt-2 flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleDictateMessage(m.id, m.content || displayText)}
+                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium border transition ${
+                          speakingMsgId === m.id
+                            ? "bg-twiggy-500 border-twiggy-500 text-white"
+                            : "bg-white border-slate-200 text-slate-500 hover:text-twiggy-600 hover:border-orange-300"
+                        }`}
+                        title={speakingMsgId === m.id ? "Stop audio" : "Listen"}
+                      >
+                        {loadingAudioMsgId === m.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : speakingMsgId === m.id ? (
+                          <Square className="w-3 h-3" />
+                        ) : (
+                          <Volume2 className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                      {m.meta?.tool_calls !== undefined && (
+                        <span className="text-[10px] text-slate-400">
+                          {m.meta.tool_calls} tools · {m.meta.latency_ms ?? 0}ms
+                          {m.meta.cost_usd ? ` · $${m.meta.cost_usd.toFixed(5)}` : ""}
+                        </span>
+                      )}
                     </div>
                   )}
                 </div>
