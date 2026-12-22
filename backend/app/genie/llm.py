@@ -15,6 +15,7 @@ class ToolCall:
     id: str
     name: str
     arguments: dict[str, Any]
+    extra_content: dict[str, Any] | None = None
 
 
 @dataclass
@@ -73,7 +74,16 @@ class OpenAICompatibleLLM:
                     args = json.loads(tc.function.arguments or "{}")
                 except json.JSONDecodeError:
                     args = {}
-                tool_calls.append(ToolCall(id=tc.id, name=tc.function.name, arguments=args))
+                extra = getattr(tc, "model_extra", None) or {}
+                extra_content = extra.get("extra_content") if isinstance(extra, dict) else None
+                tool_calls.append(
+                    ToolCall(
+                        id=tc.id,
+                        name=tc.function.name,
+                        arguments=args,
+                        extra_content=extra_content,
+                    )
+                )
 
         usage = resp.usage
         return LLMResponse(

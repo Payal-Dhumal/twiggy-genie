@@ -290,7 +290,13 @@ async def run_genie_turn(
 
     # 4. Hand-written tool-calling loop (max 8 tool calls)
     for _step in range(MAX_TOOL_CALLS + 1):
-        resp = await llm.complete(llm_messages, openai_tools)
+        try:
+            resp = await llm.complete(llm_messages, openai_tools)
+        except Exception as exc:
+            err_msg = f"LLM request failed: {exc}"
+            yield _sse("error", {"code": "LLM_ERROR", "message": err_msg})
+            yield _finish_assistant("Sorry, I ran into an issue reaching the AI model. Please try again.")
+            return
         total_input_tokens += resp.input_tokens
         total_output_tokens += resp.output_tokens
 
@@ -298,19 +304,23 @@ async def run_genie_turn(
             final_text = resp.content or ""
             break
 
-        # Append assistant message with tool calls
+        # Append assistant message with tool calls (preserve extra_content such as Gemini thought_signature)
+        tc_payloads: list[dict[str, Any]] = []
+        for tc in resp.tool_calls:
+            entry: dict[str, Any] = {
+                "id": tc.id,
+                "type": "function",
+                "function": {"name": tc.name, "arguments": json.dumps(tc.arguments)},
+            }
+            if tc.extra_content:
+                entry["extra_content"] = tc.extra_content
+            tc_payloads.append(entry)
+
         llm_messages.append(
             {
                 "role": "assistant",
                 "content": resp.content or None,
-                "tool_calls": [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {"name": tc.name, "arguments": json.dumps(tc.arguments)},
-                    }
-                    for tc in resp.tool_calls
-                ],
+                "tool_calls": tc_payloads,
             }
         )
 
