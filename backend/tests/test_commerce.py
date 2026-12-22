@@ -218,3 +218,20 @@ def test_search_dedup_and_dish_level_eta(db: Session):
         assert d.eta_minutes is not None
         assert d.eta_minutes >= d.prep_minutes + 1
 
+
+def test_light_dinner_excludes_desserts(db: Session):
+    from backend.app.commerce.schemas import SearchRestaurantsInput
+
+    user, _ = create_eval_user_and_token(db, diet="veg", allergens=[], city="Bengaluru")
+    res = service.search_restaurants(db, user, SearchRestaurantsInput(query="light dinner", limit=10))
+    assert res.restaurants
+    for rest in res.restaurants:
+        assert rest.cuisine.lower() != "desserts", f"Dinner search returned dessert restaurant {rest.name}"
+        for d in rest.matching_dishes:
+            assert d.spice_level <= 2, f"Light dinner returned high-spice dish {d.name} ({d.spice_level})"
+
+    # Explicit dessert query still returns desserts
+    desserts = service.search_restaurants(db, user, SearchRestaurantsInput(cuisine="Desserts", limit=5))
+    assert desserts.restaurants
+    assert all(r.cuisine == "Desserts" for r in desserts.restaurants)
+

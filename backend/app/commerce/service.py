@@ -230,14 +230,27 @@ def search_restaurants(db: Session, user: User, params: SearchRestaurantsInput) 
     query_text = (params.query or "").strip().lower()
     query_tokens = [tok for tok in query_text.split() if len(tok) > 1]
 
+    # Exclude Desserts automatically for savory/meal queries unless user explicitly asks for sweets/desserts
+    meal_words = {"dinner", "lunch", "breakfast", "meal", "meals", "light", "savory", "savoury", "spicy"}
+    dessert_words = {"sweet", "sweets", "dessert", "desserts", "cake", "rasmalai", "custard", "gulab", "jamun", "halwa", "ice cream", "kheer", "pastry", "brownie"}
+    is_meal_query = bool(set(query_tokens) & meal_words) and not bool(set(query_tokens) & dessert_words)
+    is_light_query = "light" in query_tokens
+    if params.cuisine is None and is_meal_query:
+        restaurants = [r for r in restaurants if r.cuisine.lower() != "desserts"]
+
+    # When query is generic meal intent (e.g. "light dinner"), don't require dish names to contain the word "dinner"
+    generic_meal_tokens = {"light", "dinner", "lunch", "breakfast", "meal", "meals", "something", "good", "nice", "healthy"}
+    effective_query_tokens = [tok for tok in query_tokens if tok not in generic_meal_tokens]
+    is_generic_meal_only = bool(query_tokens) and not effective_query_tokens
+
     scored_results: list[tuple[tuple, RestaurantSearchItem]] = []
     for rest in restaurants:
         rest_name_clean = policy.sanitize_name(rest.name, 120)
         rest_open = is_open_at(rest.open_hours, rest.is_open, current_dt)
-        rest_text_match = bool(query_text) and (
+        rest_text_match = bool(effective_query_tokens) and (
             query_text in rest_name_clean.lower()
             or query_text in rest.cuisine.lower()
-            or (query_tokens and all(tok in rest_name_clean.lower() or tok in rest.cuisine.lower() for tok in query_tokens))
+            or all(tok in rest_name_clean.lower() or tok in rest.cuisine.lower() for tok in effective_query_tokens)
         )
 
         # Evaluate dishes
@@ -254,25 +267,27 @@ def search_restaurants(db: Session, user: User, params: SearchRestaurantsInput) 
                 continue
             if params.min_spice is not None and dish.spice_level < params.min_spice:
                 continue
+            if is_light_query and params.max_spice is None and dish.spice_level > 2:
+                continue
             dish_eta = compute_eta_minutes(dish.prep_minutes, rest.lat, rest.lng, user_lat, user_lng)
             if params.max_eta_minutes is not None and dish_eta > params.max_eta_minutes:
                 continue
 
             score = 0
             dname = dish.name.lower()
-            if query_text:
+            if query_text and not is_generic_meal_only:
                 if query_text in dname:
                     score = 3
-                elif query_tokens and all(tok in dname for tok in query_tokens):
+                elif effective_query_tokens and all(tok in dname for tok in effective_query_tokens):
                     score = 2
-                elif query_tokens and any(tok in dname for tok in query_tokens):
+                elif effective_query_tokens and any(tok in dname for tok in effective_query_tokens):
                     score = 1
                 elif rest_text_match:
                     score = 1
                 else:
                     continue
             else:
-                score = 1
+                score = 2 if (is_light_query and rest.cuisine.lower() in ("healthy", "south indian", "north indian")) else 1
             matching_dishes.append((score, dish, dish_eta))
 
         if not matching_dishes:

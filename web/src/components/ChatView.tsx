@@ -68,7 +68,6 @@ function spiceLabel(level: number): string | null {
 function extractFoodCards(trace?: ToolTraceItem[], assistantContent?: string): FlatFoodCard[] {
   if (!trace || !trace.length) return [];
   const replyLower = (assistantContent || "").toLowerCase();
-  if (!replyLower.trim()) return [];
 
   const allRestaurants: RestaurantOption[] = [];
   for (let i = trace.length - 1; i >= 0; i--) {
@@ -103,27 +102,61 @@ function extractFoodCards(trace?: ToolTraceItem[], assistantContent?: string): F
     }
   }
 
-  // Only include restaurants & dishes actually mentioned in the assistant's reply, deduplicated
-  const cards: FlatFoodCard[] = [];
+  if (!allRestaurants.length) return [];
+
+  // First try matching restaurants & dishes explicitly mentioned in the assistant reply
+  const matched: FlatFoodCard[] = [];
   const seenKeys = new Set<string>();
-  for (const r of allRestaurants) {
-    if (!replyLower.includes(r.name.toLowerCase())) continue;
-    for (const d of r.dishes) {
-      const nameLow = d.name.toLowerCase();
-      if (!replyLower.includes(nameLow)) continue;
-      const dedupeKey = `${r.id}|${nameLow}`;
-      if (seenKeys.has(dedupeKey)) continue;
-      seenKeys.add(dedupeKey);
-      cards.push({
-        restaurantId: r.id,
-        restaurantName: r.name,
-        restaurantRating: r.rating,
-        dish: d,
-        etaMinutes: typeof d.eta_minutes === "number" ? d.eta_minutes : r.eta_minutes,
-      });
+  if (replyLower.trim()) {
+    for (const r of allRestaurants) {
+      if (!replyLower.includes(r.name.toLowerCase())) continue;
+      for (const d of r.dishes) {
+        const nameLow = d.name.toLowerCase();
+        if (!replyLower.includes(nameLow)) continue;
+        const dedupeKey = `${r.id}|${nameLow}`;
+        if (seenKeys.has(dedupeKey)) continue;
+        seenKeys.add(dedupeKey);
+        matched.push({
+          restaurantId: r.id,
+          restaurantName: r.name,
+          restaurantRating: r.rating,
+          dish: d,
+          etaMinutes: typeof d.eta_minutes === "number" ? d.eta_minutes : r.eta_minutes,
+        });
+      }
     }
   }
-  return cards;
+  if (matched.length > 0) return matched;
+
+  // Otherwise (when the assistant gives a short 1-sentence intro without repeating a list),
+  // show 1 top distinct dish per open restaurant (up to 4 consistent cards).
+  const fallback: FlatFoodCard[] = [];
+  for (const r of allRestaurants.slice(0, 4)) {
+    const d = r.dishes[0];
+    if (!d) continue;
+    const dedupeKey = `${r.id}|${d.name.toLowerCase()}`;
+    if (seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
+    fallback.push({
+      restaurantId: r.id,
+      restaurantName: r.name,
+      restaurantRating: r.rating,
+      dish: d,
+      etaMinutes: typeof d.eta_minutes === "number" ? d.eta_minutes : r.eta_minutes,
+    });
+  }
+  return fallback;
+}
+
+function stripDuplicateListText(content: string): string {
+  const lines = content.replace(/\r\n/g, "\n").split("\n");
+  const kept: string[] = [];
+  for (const line of lines) {
+    const t = line.trim();
+    if (/^\d+\.\s+/.test(t) || /^[-*•]\s+/.test(t)) continue;
+    kept.push(line);
+  }
+  return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
 function FoodRecommendationCards({
@@ -587,42 +620,55 @@ export function ChatView({ profile }: { profile: Profile }) {
             </div>
           )}
 
-          {messages.map((m) => (
-            <div key={m.id} className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}>
-              <div
-                className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm break-words ${
-                  m.role === "user"
-                    ? "bg-twiggy-500 text-white shadow-sm whitespace-pre-wrap"
-                    : "bg-slate-50 text-slate-800 border border-slate-200 shadow-sm"
-                }`}
-              >
-                {m.role === "assistant" ? (
-                  m.content ? (
-                    <SafeMarkdown content={m.content} />
-                  ) : busy ? (
-                    <span className="text-slate-400">Thinking...</span>
-                  ) : null
-                ) : (
-                  m.content
-                )}
-                {m.role === "assistant" && m.tool_trace && (
-                  <FoodRecommendationCards
-                    cards={extractFoodCards(m.tool_trace, m.content)}
-                    disabled={busy || cartBusy}
-                    addedDishIds={addedDishIds}
-                    onAddToCart={handleAddDishCard}
-                  />
-                )}
-                {m.role === "assistant" && m.tool_trace && <ToolTraceBlock trace={m.tool_trace} />}
-                {m.role === "assistant" && m.meta?.tool_calls !== undefined && (
-                  <div className="mt-1.5 text-[10px] text-slate-400">
-                    {m.meta.tool_calls} tools · {m.meta.latency_ms ?? 0}ms
-                    {m.meta.cost_usd ? ` · $${m.meta.cost_usd.toFixed(5)}` : ""}
-                  </div>
-                )}
+          {messages.map((m) => {
+            const foodCards =
+              m.role === "assistant" && m.tool_trace
+                ? extractFoodCards(m.tool_trace, m.content)
+                : [];
+            const displayText =
+              m.role === "assistant" && foodCards.length > 0
+                ? stripDuplicateListText(m.content)
+                : m.content;
+
+            return (
+              <div key={m.id} className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}>
+                <div
+                  className={`max-w-[88%] rounded-2xl px-4 py-3 text-sm break-words ${
+                    m.role === "user"
+                      ? "bg-twiggy-500 text-white shadow-sm whitespace-pre-wrap"
+                      : "bg-slate-50 text-slate-800 border border-slate-200 shadow-sm"
+                  }`}
+                >
+                  {m.role === "assistant" ? (
+                    displayText ? (
+                      <SafeMarkdown content={displayText} />
+                    ) : foodCards.length > 0 ? (
+                      <p className="text-sm text-slate-700">Here are some matching options for you:</p>
+                    ) : busy ? (
+                      <span className="text-slate-400">Thinking...</span>
+                    ) : null
+                  ) : (
+                    m.content
+                  )}
+                  {foodCards.length > 0 && (
+                    <FoodRecommendationCards
+                      cards={foodCards}
+                      disabled={busy || cartBusy}
+                      addedDishIds={addedDishIds}
+                      onAddToCart={handleAddDishCard}
+                    />
+                  )}
+                  {m.role === "assistant" && m.tool_trace && <ToolTraceBlock trace={m.tool_trace} />}
+                  {m.role === "assistant" && m.meta?.tool_calls !== undefined && (
+                    <div className="mt-1.5 text-[10px] text-slate-400">
+                      {m.meta.tool_calls} tools · {m.meta.latency_ms ?? 0}ms
+                      {m.meta.cost_usd ? ` · $${m.meta.cost_usd.toFixed(5)}` : ""}
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
 
           {preview && preview.confirmation_id && Array.isArray(preview.items) && (
             <div className="rounded-xl border-2 border-twiggy-500 bg-orange-50/70 p-4 space-y-3 shadow-sm">
