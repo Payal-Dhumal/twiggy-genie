@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import io
+import logging
 import os
 import threading
 import wave
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 _lock = threading.Lock()
 _model: Any | None = None
@@ -72,12 +75,22 @@ def transcribe_pcm16(pcm_bytes: bytes, sample_rate: int = 16000) -> str:
             audio,
         ).astype(np.float32)
 
+    # Quick RMS check to skip pure silence without dropping short real speech
+    rms = float(np.sqrt(np.mean(audio * audio)))
+    if rms < 0.005:
+        logger.info("STT skipped: near-silence audio (rms=%.5f, duration=%.2fs)", rms, len(audio) / 16000.0)
+        return ""
+
     model = get_whisper_model()
     segments, _info = model.transcribe(
         audio,
         language="en",
         beam_size=1,
-        vad_filter=True,
+        # Client already gates audio with RMS speech detection; Silero vad_filter=True
+        # was stripping short utterances to empty text before reaching the LLM.
+        vad_filter=False,
     )
     text = " ".join(seg.text.strip() for seg in segments if seg.text and seg.text.strip())
-    return text.strip()
+    result = text.strip()
+    logger.info("STT transcribed (%.2fs, rms=%.4f): %r", len(audio) / 16000.0, rms, result)
+    return result

@@ -315,6 +315,7 @@ export function ChatView({ profile }: { profile: Profile }) {
   const [lastPlacedOrder, setLastPlacedOrder] = useState<Order | null>(null);
   const [highlightedOrderId, setHighlightedOrderId] = useState<string | null>(null);
   const [inCall, setInCall] = useState(false);
+  const [voiceTurnLocked, setVoiceTurnLocked] = useState(false);
   const voiceAsstIdRef = useRef<string | null>(null);
   const voiceTraceRef = useRef<ToolTraceItem[]>([]);
   const voiceTextRef = useRef<string>("");
@@ -330,12 +331,14 @@ export function ChatView({ profile }: { profile: Profile }) {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, preview, busy]);
 
+  const inputLocked = busy || voiceTurnLocked;
+
   const sendTurn = async (opts: {
     message: string;
     confirm_button?: boolean;
     cancel_preview?: boolean;
   }) => {
-    if (busy) return;
+    if (inputLocked) return;
     setError(null);
     setBusy(true);
 
@@ -655,11 +658,16 @@ export function ChatView({ profile }: { profile: Profile }) {
     }
   }, []);
 
-  const handleVoiceEnd = useCallback(() => setInCall(false), []);
+  const handleVoiceEnd = useCallback(() => {
+    setInCall(false);
+    setVoiceTurnLocked(false);
+  }, []);
   const handleVoiceError = useCallback((msg: string) => setError(msg), []);
+  const handleVoiceTurnLock = useCallback((locked: boolean) => setVoiceTurnLocked(locked), []);
 
   const newChat = () => {
     setInCall(false);
+    setVoiceTurnLocked(false);
     setConversationId(null);
     setMessages([]);
     setPreview(null);
@@ -712,6 +720,7 @@ export function ChatView({ profile }: { profile: Profile }) {
             conversationId={conversationId}
             onUserTranscript={handleVoiceTranscript}
             onGenieEvent={handleVoiceGenieEvent}
+            onTurnLockChange={handleVoiceTurnLock}
             onEnd={handleVoiceEnd}
             onError={handleVoiceError}
           />
@@ -957,13 +966,13 @@ export function ChatView({ profile }: { profile: Profile }) {
             type="text"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="Ask Genie to find or order food..."
-            disabled={busy}
+            placeholder={inputLocked ? "Please wait for Genie to finish..." : "Ask Genie to find or order food..."}
+            disabled={inputLocked}
             className="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-twiggy-500 disabled:bg-slate-50"
           />
           <button
             type="submit"
-            disabled={busy || !input.trim()}
+            disabled={inputLocked || !input.trim()}
             className="px-4 py-2.5 rounded-xl bg-twiggy-500 hover:bg-twiggy-600 text-white text-sm font-medium flex items-center gap-1.5 disabled:opacity-50"
           >
             <Send className="w-4 h-4" />

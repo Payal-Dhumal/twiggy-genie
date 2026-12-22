@@ -1,9 +1,18 @@
-"""Full-duplex WebSocket voice endpoint reusing Genie agent & all 8 MCP tools."""
+"""Full-duplex WebSocket voice endpoint reusing Genie agent & all 8 MCP tools.
+
+Strict single-turn lock:
+- Once a user utterance starts processing, no new audio bytes, utterance_end, or
+  text_utterance are accepted until TTS playback finishes (client sends
+  `tts_playback_done`) or an error/empty transcript occurs.
+- Genie text and card events are buffered until TTS audio is synthesized so text
+  and audio start at the exact same moment.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from typing import Any
 
 import httpx
@@ -16,6 +25,8 @@ from backend.app.db import SessionLocal
 from backend.app.genie.agent import run_genie_turn
 from backend.app.genie.mcp_client import MCPToolClient
 from backend.app.voice import stt, tts
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/voice", tags=["voice"])
 
@@ -77,7 +88,6 @@ async def voice_ws(websocket: WebSocket):
         profile_diet = profile.diet if profile else "nonveg"
         profile_allergens = list(profile.allergens_json or []) if profile else []
         profile_budget = profile.default_budget if profile else None
-        # Mint a short-lived MCP bearer token for this call session
         mcp_token, _ = issue_token(db, user, label="voice-call", is_session=True, ttl_hours=2)
 
     await websocket.accept()
@@ -89,7 +99,7 @@ async def voice_ws(websocket: WebSocket):
 
     conversation_id: str | None = websocket.query_params.get("conversation_id") or None
     audio_buffer = bytearray()
-    muted = False
+    turn_locked = False
     active_task: asyncio.Task | None = None
     send_lock = asyncio.Lock()
 
@@ -100,6 +110,12 @@ async def voice_ws(websocket: WebSocket):
     async def send_bytes(data: bytes) -> None:
         async with send_lock:
             await websocket.send_bytes(data)
+
+    async def unlock_and_listen() -> None:
+        nonlocal turn_locked
+        turn_locked = False
+        audio_buffer.clear()
+        await send_json({"type": "status", "state": "listening"})
 
     async def cancel_active() -> None:
         nonlocal active_task
@@ -114,10 +130,13 @@ async def voice_ws(websocket: WebSocket):
     async def process_turn(text: str) -> None:
         nonlocal conversation_id
         try:
+            logger.info("Voice LLM turn start: %r", text)
             await send_json({"type": "transcript", "role": "user", "text": text})
             await send_json({"type": "status", "state": "thinking"})
 
             assistant_parts: list[str] = []
+            buffered_events: list[tuple[str, dict[str, Any]]] = []
+
             with SessionLocal() as db:
                 async for chunk in run_genie_turn(
                     db=db,
@@ -138,39 +157,41 @@ async def voice_ws(websocket: WebSocket):
                         conversation_id = ev_data["conversation_id"]
                     if ev_name == "token":
                         assistant_parts.append(ev_data.get("text", ""))
-                    await send_json({"type": "genie_event", "event": ev_name, "data": ev_data})
+                    # Buffer all events so text and cards appear simultaneously with TTS audio
+                    buffered_events.append((ev_name, ev_data))
 
             reply_text = "".join(assistant_parts).strip()
             if not reply_text:
-                await send_json({"type": "status", "state": "listening"})
+                for ev_name, ev_data in buffered_events:
+                    await send_json({"type": "genie_event", "event": ev_name, "data": ev_data})
+                await unlock_and_listen()
                 return
 
-            await send_json({"type": "status", "state": "speaking"})
+            # Keep status in `thinking` (cooking animation) while preparing TTS audio
             spoken_wav, active_tts = await asyncio.to_thread(tts.synthesize_with_fallback, reply_text)
+            logger.info("Voice TTS ready: engine=%s bytes=%d", active_tts, len(spoken_wav) if spoken_wav else 0)
+
+            # Flush events + audio together so text and voice start at the same time
+            await send_json({"type": "tts_start", "engine": active_tts, "text": reply_text})
+            for ev_name, ev_data in buffered_events:
+                await send_json({"type": "genie_event", "event": ev_name, "data": ev_data})
 
             if spoken_wav:
-                await send_json({"type": "tts_start", "engine": active_tts, "text": reply_text})
                 await send_bytes(spoken_wav)
-                await send_json({"type": "tts_end"})
-            else:
-                await send_json({"type": "tts_start", "engine": "browser", "text": reply_text})
-                await send_json({"type": "tts_end"})
-
-            await send_json({"type": "status", "state": "listening"})
+            await send_json({"type": "tts_end"})
+            await send_json({"type": "status", "state": "speaking"})
+            # Wait for client `tts_playback_done` before unlocking turn and reactivating mic.
         except asyncio.CancelledError:
-            await send_json({"type": "status", "state": "interrupted"})
             raise
         except Exception as exc:
+            logger.exception("Voice turn failed")
             await send_json({"type": "error", "message": f"Voice turn failed: {exc}"})
-            await send_json({"type": "status", "state": "listening"})
+            await unlock_and_listen()
 
-    tts_engine = tts.preferred_tts_engine()
     await send_json(
         {
             "type": "ready",
             "conversation_id": conversation_id,
-            "stt": "faster-whisper" if stt.stt_available() else "unavailable",
-            "tts": tts_engine,
         }
     )
     await send_json({"type": "status", "state": "listening"})
@@ -182,7 +203,7 @@ async def voice_ws(websocket: WebSocket):
                 break
 
             if "bytes" in msg and msg["bytes"] is not None:
-                if not muted:
+                if not turn_locked:
                     audio_buffer.extend(msg["bytes"])
                     # Guard memory on 8 GB RAM: cap single utterance buffer at ~60s of 16kHz PCM16 (~1.9 MB)
                     if len(audio_buffer) > 1_920_000:
@@ -201,44 +222,46 @@ async def voice_ws(websocket: WebSocket):
             if mtype == "start":
                 if isinstance(data.get("conversation_id"), str) and data["conversation_id"]:
                     conversation_id = data["conversation_id"]
-            elif mtype == "mute":
-                muted = bool(data.get("muted", False))
-                if muted:
-                    audio_buffer.clear()
-                await send_json({"type": "status", "state": "muted" if muted else "listening"})
+            elif mtype == "tts_playback_done":
+                logger.info("Voice turn complete; unlocking mic")
+                await unlock_and_listen()
             elif mtype == "interrupt":
                 await cancel_active()
-                audio_buffer.clear()
-                await send_json({"type": "status", "state": "listening"})
+                await unlock_and_listen()
             elif mtype == "end":
                 await cancel_active()
                 break
             elif mtype == "text_utterance":
+                if turn_locked:
+                    continue
                 text = str(data.get("text") or "").strip()
                 if text:
-                    await cancel_active()
+                    turn_locked = True
                     audio_buffer.clear()
                     active_task = asyncio.create_task(process_turn(text))
             elif mtype == "utterance_end":
+                if turn_locked:
+                    audio_buffer.clear()
+                    continue
                 pcm = bytes(audio_buffer)
                 audio_buffer.clear()
                 if not pcm:
                     continue
                 if not stt.stt_available():
-                    await send_json({"type": "error", "message": "Faster-Whisper is not installed on the server."})
+                    await send_json({"type": "error", "message": "Speech recognition is unavailable on the server."})
                     continue
-                await cancel_active()
-                await send_json({"type": "status", "state": "transcribing"})
+                turn_locked = True
+                await send_json({"type": "status", "state": "thinking"})
                 try:
                     transcript = await asyncio.to_thread(stt.transcribe_pcm16, pcm, 16000)
                 except Exception as exc:
                     await send_json({"type": "error", "message": f"Speech recognition failed: {exc}"})
-                    await send_json({"type": "status", "state": "listening"})
+                    await unlock_and_listen()
                     continue
                 if transcript:
                     active_task = asyncio.create_task(process_turn(transcript))
                 else:
-                    await send_json({"type": "status", "state": "listening"})
+                    await unlock_and_listen()
     except WebSocketDisconnect:
         pass
     finally:

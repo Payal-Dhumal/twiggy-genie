@@ -33,19 +33,17 @@ def test_voice_status_and_ws_controls(test_db_url):
         except Exception:
             pass
 
-        # Authenticated WebSocket works cleanly
+        # Authenticated WebSocket works cleanly with strict turn-lock & tts_playback_done
         ev = client.post("/api/eval/token", json={"diet": "veg", "allergens": [], "city": "Bengaluru"})
         token = ev.json()["token"]
         with client.websocket_connect(f"/api/voice/ws?token={token}") as ws:
             ready = ws.receive_json()
             assert ready["type"] == "ready"
+            assert "tts" not in ready  # UI no longer receives technical TTS engine labels in ready
             status1 = ws.receive_json()
             assert status1 == {"type": "status", "state": "listening"}
 
-            ws.send_json({"type": "mute", "muted": True})
-            assert ws.receive_json() == {"type": "status", "state": "muted"}
-
-            ws.send_json({"type": "mute", "muted": False})
+            ws.send_json({"type": "tts_playback_done"})
             assert ws.receive_json() == {"type": "status", "state": "listening"}
 
             ws.send_json({"type": "interrupt"})
