@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { PhoneOff, Radio } from "lucide-react";
+import { Mic, MicOff, PhoneOff, Radio, Square } from "lucide-react";
 import { CookingIndicator } from "./CookingIndicator";
 
 export type VoiceCallState = "connecting" | "listening" | "thinking" | "speaking" | "error";
@@ -62,6 +62,7 @@ export function VoiceCallBar({
 }: VoiceCallBarProps) {
   const [state, setState] = useState<VoiceCallState>("connecting");
   const [elapsed, setElapsed] = useState(0);
+  const [muted, setMuted] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -69,6 +70,7 @@ export function VoiceCallBar({
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const currentAudioRef = useRef<HTMLAudioElement | null>(null);
   const micLockedRef = useRef(false);
+  const userMutedRef = useRef(false);
   const inSpeechRef = useRef(false);
   const lastVoiceAtRef = useRef(0);
   const speechStartedAtRef = useRef(0);
@@ -139,6 +141,17 @@ export function VoiceCallBar({
       wsRef.current = null;
     }
   }, [setTurnLock, stopPlayback]);
+
+  const toggleMute = useCallback(() => {
+    setMuted((prev) => {
+      const next = !prev;
+      userMutedRef.current = next;
+      if (next) {
+        inSpeechRef.current = false;
+      }
+      return next;
+    });
+  }, []);
 
   const handleEnd = useCallback(() => {
     cleanup();
@@ -295,7 +308,7 @@ export function VoiceCallBar({
         processorRef.current = processor;
 
         processor.onaudioprocess = (e) => {
-          if (closedRef.current || micLockedRef.current) return;
+          if (closedRef.current || micLockedRef.current || userMutedRef.current) return;
           if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
 
           const input = e.inputBuffer.getChannelData(0);
@@ -360,7 +373,7 @@ export function VoiceCallBar({
   ]);
 
   return (
-    <div className="px-4 py-2.5 bg-gradient-to-r from-twiggy-600 to-orange-500 text-white flex items-center justify-between gap-2 shadow-sm">
+    <div className="px-4 py-2.5 bg-gradient-to-r from-twiggy-600 to-orange-500 text-white flex flex-wrap items-center justify-between gap-2 shadow-sm">
       <div className="flex items-center gap-2.5">
         <span
           className={`w-2.5 h-2.5 rounded-full transition-all ${
@@ -373,23 +386,54 @@ export function VoiceCallBar({
         />
         <div className="flex items-center gap-2 text-xs font-semibold">
           <Radio className="w-3.5 h-3.5" />
-          {state === "thinking" || state === "speaking" ? (
+          {state === "thinking" ? (
             <CookingIndicator variant="onOrange" />
           ) : (
-            <span>{state === "connecting" ? "Connecting..." : state === "error" ? "Connection error" : "Listening..."}</span>
+            <span>
+              {state === "connecting"
+                ? "Connecting..."
+                : state === "speaking"
+                ? "Speaking..."
+                : state === "error"
+                ? "Connection error"
+                : "Listening..."}
+            </span>
           )}
           <span className="font-mono text-orange-100">{formatDuration(elapsed)}</span>
         </div>
       </div>
 
-      <button
-        type="button"
-        onClick={handleEnd}
-        className="px-3 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold flex items-center gap-1"
-      >
-        <PhoneOff className="w-3.5 h-3.5" />
-        End Call
-      </button>
+      <div className="flex items-center gap-2">
+        {state === "speaking" && (
+          <button
+            type="button"
+            onClick={finishPlaybackAndReactivate}
+            className="px-2.5 py-1 rounded-lg bg-white/20 hover:bg-white/30 text-white text-xs font-medium flex items-center gap-1"
+            title="Stop narration"
+          >
+            <Square className="w-3 h-3" />
+            Stop Narration
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={toggleMute}
+          className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1 transition ${
+            muted ? "bg-amber-200 text-amber-900" : "bg-white/20 hover:bg-white/30 text-white"
+          }`}
+        >
+          {muted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+          {muted ? "Unmute" : "Mute"}
+        </button>
+        <button
+          type="button"
+          onClick={handleEnd}
+          className="px-3 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold flex items-center gap-1"
+        >
+          <PhoneOff className="w-3.5 h-3.5" />
+          End Call
+        </button>
+      </div>
     </div>
   );
 }
