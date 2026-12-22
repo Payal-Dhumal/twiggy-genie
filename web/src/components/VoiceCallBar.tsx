@@ -113,13 +113,14 @@ export function VoiceCallBar({
   }, []);
 
   const finishPlaybackAndReactivate = useCallback(() => {
+    flushPendingEvents();
     stopPlayback();
     setTurnLock(false);
     setState("listening");
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: "tts_playback_done" }));
     }
-  }, [setTurnLock, stopPlayback]);
+  }, [flushPendingEvents, setTurnLock, stopPlayback]);
 
   const cleanup = useCallback(() => {
     if (closedRef.current) return;

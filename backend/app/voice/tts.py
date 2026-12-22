@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import logging
 import os
 import re
 import threading
@@ -14,6 +15,8 @@ from typing import Any
 import httpx
 
 from backend.app.config import ROOT_DIR
+
+logger = logging.getLogger(__name__)
 
 _lock = threading.Lock()
 _voice: Any | None = None
@@ -68,22 +71,23 @@ def _pcm16_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 24000) -> bytes:
     return buf.getvalue()
 
 
-def synthesize_gemini_wav(text: str, timeout: float = 20.0) -> bytes | None:
+def synthesize_gemini_wav(text: str, timeout: float = 45.0) -> bytes | None:
     """Synthesize speech using Gemini TTS (returns WAV bytes or None on failure)."""
     api_key = get_gemini_tts_key()
     if not api_key:
+        logger.warning("Gemini TTS skipped: no API key found")
         return None
     spoken = clean_text_for_speech(text)
     if not spoken:
         return None
 
-    # Keep spoken turns snappy
-    if len(spoken) > 500:
-        spoken = spoken[:500].rsplit(" ", 1)[0]
+    # Keep spoken turns concise & fast
+    if len(spoken) > 380:
+        spoken = spoken[:380].rsplit(" ", 1)[0]
 
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_TTS_MODEL}:generateContent"
     payload = {
-        "contents": [{"parts": [{"text": f"Speak naturally, warmly, and concisely: {spoken}"}]}],
+        "contents": [{"parts": [{"text": spoken}]}],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
             "speechConfig": {
@@ -96,11 +100,13 @@ def synthesize_gemini_wav(text: str, timeout: float = 20.0) -> bytes | None:
     try:
         resp = httpx.post(url, params={"key": api_key}, json=payload, timeout=timeout)
         if resp.status_code != 200:
+            logger.warning("Gemini TTS HTTP %s: %s", resp.status_code, resp.text[:300])
             return None
         data = resp.json()
         part = data["candidates"][0]["content"]["parts"][0]["inlineData"]
         pcm_b64 = part.get("data", "")
         if not pcm_b64:
+            logger.warning("Gemini TTS returned empty audio data")
             return None
         pcm_bytes = base64.b64decode(pcm_b64)
         mime = str(part.get("mimeType", ""))
@@ -109,7 +115,8 @@ def synthesize_gemini_wav(text: str, timeout: float = 20.0) -> bytes | None:
         if rate_match:
             sample_rate = int(rate_match.group(1))
         return _pcm16_to_wav_bytes(pcm_bytes, sample_rate=sample_rate)
-    except Exception:
+    except Exception as exc:
+        logger.warning("Gemini TTS failed: %s", exc)
         return None
 
 

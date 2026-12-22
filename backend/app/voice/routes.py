@@ -171,11 +171,11 @@ async def voice_ws(websocket: WebSocket):
             spoken_wav, active_tts = await asyncio.to_thread(tts.synthesize_with_fallback, reply_text)
             logger.info("Voice TTS ready: engine=%s bytes=%d", active_tts, len(spoken_wav) if spoken_wav else 0)
 
-            # Flush events + audio together so text and voice start at the same time
-            await send_json({"type": "tts_start", "engine": active_tts, "text": reply_text})
+            # Emit buffered genie events FIRST so client has text & cards ready before tts_start triggers flush+playback
             for ev_name, ev_data in buffered_events:
                 await send_json({"type": "genie_event", "event": ev_name, "data": ev_data})
 
+            await send_json({"type": "tts_start", "engine": active_tts, "text": reply_text})
             if spoken_wav:
                 await send_bytes(spoken_wav)
             await send_json({"type": "tts_end"})
