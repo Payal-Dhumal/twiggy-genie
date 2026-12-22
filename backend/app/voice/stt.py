@@ -33,12 +33,23 @@ def get_whisper_model() -> Any:
             if _model is None:
                 from faster_whisper import WhisperModel
 
-                _model = WhisperModel(
-                    _model_name,
-                    device="cpu",
-                    compute_type="int8",
-                    cpu_threads=max(1, min(4, os.cpu_count() or 2)),
-                )
+                threads = max(1, min(4, os.cpu_count() or 2))
+                try:
+                    # Prefer local cache to avoid ~15s HuggingFace metadata check on cold start
+                    _model = WhisperModel(
+                        _model_name,
+                        device="cpu",
+                        compute_type="int8",
+                        cpu_threads=threads,
+                        local_files_only=True,
+                    )
+                except Exception:
+                    _model = WhisperModel(
+                        _model_name,
+                        device="cpu",
+                        compute_type="int8",
+                        cpu_threads=threads,
+                    )
     return _model
 
 

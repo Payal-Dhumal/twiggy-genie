@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Mic, MicOff, PhoneOff, Radio, Square } from "lucide-react";
+import { Mic, MicOff, PhoneOff, Radio, Send, Square } from "lucide-react";
 import { speakBrowserChunked } from "../utils/speech";
 
 export type VoiceCallState = "connecting" | "listening" | "thinking" | "speaking" | "error";
@@ -17,9 +17,10 @@ interface VoiceCallBarProps {
 }
 
 const TARGET_SAMPLE_RATE = 16000;
-const SPEECH_RMS_THRESHOLD = 0.01;
+const BASE_SPEECH_RMS_THRESHOLD = 0.014;
 const SILENCE_MS_TO_END = 950;
-const MIN_SPEECH_MS = 220;
+const MIN_SPEECH_MS = 250;
+const MAX_UTTERANCE_MS = 10000;
 
 function downsampleToInt16(buffer: Float32Array, inputRate: number, targetRate: number): Int16Array {
   if (inputRate === targetRate) {
@@ -62,6 +63,7 @@ export function VoiceCallBar({
 }: VoiceCallBarProps) {
   const [state, setState] = useState<VoiceCallState>("connecting");
   const [muted, setMuted] = useState(false);
+  const [micActive, setMicActive] = useState(false);
 
   // Store callbacks in refs so the WebSocket + AudioContext effect never tears down on parent re-renders
   const cbRef = useRef({
@@ -103,6 +105,7 @@ export function VoiceCallBar({
   const inSpeechRef = useRef(false);
   const lastVoiceAtRef = useRef(0);
   const speechStartedAtRef = useRef(0);
+  const noiseFloorRef = useRef(0.005);
   const closedRef = useRef(false);
   const pendingEventsRef = useRef<Array<{ event: string; data: any }>>([]);
 
@@ -207,6 +210,17 @@ export function VoiceCallBar({
       return next;
     });
   }, []);
+
+  const flushUtteranceNow = useCallback(() => {
+    if (closedRef.current || micLockedRef.current) return;
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    if (!inSpeechRef.current) return;
+    inSpeechRef.current = false;
+    setMicActive(false);
+    setTurnLock(true);
+    setState("thinking");
+    wsRef.current.send(JSON.stringify({ type: "utterance_end" }));
+  }, [setTurnLock]);
 
   const handleEnd = useCallback(() => {
     cleanup();
@@ -363,6 +377,8 @@ export function VoiceCallBar({
         audioCtxRef.current = audioCtx;
         const source = audioCtx.createMediaStreamSource(stream);
         const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+        const zeroGain = audioCtx.createGain();
+        zeroGain.gain.value = 0;
         processorRef.current = processor;
 
         processor.onaudioprocess = (e) => {
@@ -377,10 +393,17 @@ export function VoiceCallBar({
           const rms = Math.sqrt(sumSq / input.length);
           const now = performance.now();
 
-          if (rms > SPEECH_RMS_THRESHOLD) {
+          // Adaptive noise floor so constant fan/AC noise never keeps speech open forever
+          if (!inSpeechRef.current) {
+            noiseFloorRef.current = noiseFloorRef.current * 0.92 + rms * 0.08;
+          }
+          const dynamicThreshold = Math.max(BASE_SPEECH_RMS_THRESHOLD, noiseFloorRef.current * 2.4);
+
+          if (rms > dynamicThreshold) {
             if (!inSpeechRef.current) {
               inSpeechRef.current = true;
               speechStartedAtRef.current = now;
+              setMicActive(true);
             }
             lastVoiceAtRef.current = now;
           }
@@ -389,10 +412,12 @@ export function VoiceCallBar({
             const pcm16 = downsampleToInt16(input, audioCtx.sampleRate, TARGET_SAMPLE_RATE);
             wsRef.current.send(pcm16.buffer);
 
-            if (now - lastVoiceAtRef.current > SILENCE_MS_TO_END) {
-              const duration = now - speechStartedAtRef.current;
+            const elapsedMs = now - speechStartedAtRef.current;
+            const silenceMs = now - lastVoiceAtRef.current;
+            if (silenceMs > SILENCE_MS_TO_END || elapsedMs > MAX_UTTERANCE_MS) {
               inSpeechRef.current = false;
-              if (duration > MIN_SPEECH_MS) {
+              setMicActive(false);
+              if (elapsedMs > MIN_SPEECH_MS) {
                 setTurnLock(true);
                 setState("thinking");
                 wsRef.current.send(JSON.stringify({ type: "utterance_end" }));
@@ -402,7 +427,8 @@ export function VoiceCallBar({
         };
 
         source.connect(processor);
-        processor.connect(audioCtx.destination);
+        processor.connect(zeroGain);
+        zeroGain.connect(audioCtx.destination);
       } catch (err) {
         cbRef.current.onError(
           err instanceof Error
@@ -426,7 +452,9 @@ export function VoiceCallBar({
         <span
           className={`w-2.5 h-2.5 rounded-full transition-all ${
             state === "listening"
-              ? "bg-emerald-300 animate-pulse"
+              ? micActive
+                ? "bg-emerald-300 ring-4 ring-emerald-300/60 scale-110"
+                : "bg-emerald-300 animate-pulse"
               : state === "speaking"
               ? "bg-white animate-pulse"
               : "bg-orange-200"
@@ -449,6 +477,17 @@ export function VoiceCallBar({
       </div>
 
       <div className="flex items-center gap-2">
+        {state === "listening" && micActive && (
+          <button
+            type="button"
+            onClick={flushUtteranceNow}
+            className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-semibold flex items-center gap-1"
+            title="Send voice prompt now"
+          >
+            <Send className="w-3 h-3" />
+            Send
+          </button>
+        )}
         {state === "speaking" && (
           <button
             type="button"
