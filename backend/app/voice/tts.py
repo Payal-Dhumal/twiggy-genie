@@ -1,63 +1,56 @@
-"""TTS adapter: Gemini TTS primary, Piper local CPU fallback, browser TTS final fallback.
+"""Local-first TTS adapter: mesm-tts (3.4 MB ONNX CPU) primary -> Piper -> browser fallback.
 
-Includes:
-- x-goog-api-key header (never leaks key in URL/httpx logs)
-- mtime-cached key loading
-- sentence-boundary chunking with PCM concatenation (no silent 380-char cutoff)
-- separate cache namespaces (gemini vs piper) + bounded LRU (64 entries)
-- in-flight request deduplication (no thundering herd)
-- 60s circuit breaker after 429/timeout
-- native async httpx.AsyncClient so WebSocket cancellation aborts immediately
+Features:
+- Instant local CPU synthesis via mesmertech/mesm-tts (no cloud latency, no API key needed)
+- Fallback chain: mesm-tts -> Piper TTS -> browser speechSynthesis
+- Bounded in-memory LRU cache (64 entries) with separate namespaces per engine
+- In-flight request deduplication (no duplicate concurrent synthesis)
+- Clean text normalization (markdown, IDs, emojis, currency, underscores)
 """
 
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
+import importlib.util
 import io
 import logging
 import os
 import re
 import threading
-import time
 import wave
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-import httpx
+import numpy as np
 
 from backend.app.config import ROOT_DIR
 
 logger = logging.getLogger(__name__)
 
+_mesm_lock = threading.Lock()
+_mesm_instance: Any | None = None
+_mesm_load_failed = False
+
 _piper_lock = threading.Lock()
 _voice: Any | None = None
 _checked_path: str | None = None
-
-# Key file cache (reloaded only when mtime changes)
-_key_lock = threading.Lock()
-_cached_key: str | None = None
-_cached_key_mtime: float = -1.0
 
 # Bounded in-memory TTS cache (max 64 entries)
 _tts_cache_lock = threading.Lock()
 _tts_cache: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
 _TTS_CACHE_MAX = 64
 
-# In-flight deduplication for concurrent identical requests (per event loop key)
+# In-flight deduplication for concurrent identical requests
 _inflight: dict[str, asyncio.Future[tuple[bytes | None, str, bool]]] = {}
 
-# Circuit breaker for Gemini TTS on transient 429/timeout failures
-_gemini_cooldown_until: float = 0.0
-_GEMINI_COOLDOWN_SEC = 15.0
+DEFAULT_MESM_DIR = ROOT_DIR / "models" / "mesm_tts"
+MESM_VOICE = os.getenv("MESM_TTS_VOICE", "heart")
+MESM_MODEL = os.getenv("MESM_TTS_MODEL", "v2f")
+MESM_SAMPLE_RATE = 24000
 
 DEFAULT_VOICE_PATH = ROOT_DIR / "models" / "piper" / "en_US-lessac-medium.onnx"
-DEFAULT_GEMINI_TTS_KEY_FILE = ROOT_DIR / "gemini_tts_key.txt"
-GEMINI_TTS_MODEL = os.getenv("GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts")
-GEMINI_TTS_VOICE = os.getenv("GEMINI_TTS_VOICE", "Kore")
-CHUNK_CHAR_LIMIT = 360
 
 _EMOJI_RE = re.compile(
     "["
@@ -69,35 +62,84 @@ _EMOJI_RE = re.compile(
 )
 
 
-def get_gemini_tts_key() -> str | None:
-    env_key = os.getenv("GEMINI_TTS_API_KEY", "").strip()
-    if env_key:
-        return env_key
-    global _cached_key, _cached_key_mtime
-    if not DEFAULT_GEMINI_TTS_KEY_FILE.exists():
+def get_mesm_dir() -> Path:
+    env_dir = os.getenv("MESM_TTS_DIR", "").strip()
+    return Path(env_dir) if env_dir else DEFAULT_MESM_DIR
+
+
+def mesm_tts_available() -> bool:
+    if _mesm_load_failed:
+        return False
+    d = get_mesm_dir()
+    if not (d / "tts.py").exists() or not (d / "tokenizer.json").exists():
+        return False
+    try:
+        import misaki  # noqa: F401
+        import onnxruntime  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def get_mesm_tts() -> Any | None:
+    global _mesm_instance, _mesm_load_failed
+    if _mesm_instance is not None:
+        return _mesm_instance
+    if _mesm_load_failed:
+        return None
+    d = get_mesm_dir()
+    tts_py = d / "tts.py"
+    if not tts_py.exists():
+        return None
+    with _mesm_lock:
+        if _mesm_instance is not None:
+            return _mesm_instance
+        try:
+            spec = importlib.util.spec_from_file_location("mesm_tts_runtime", str(tts_py))
+            if spec is None or spec.loader is None:
+                _mesm_load_failed = True
+                return None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            threads = max(1, min(4, os.cpu_count() or 2))
+            model_arg = MESM_MODEL if MESM_VOICE == "heart" else None
+            _mesm_instance = mod.MesmTTS(voice=MESM_VOICE, model=model_arg, threads=threads)
+            logger.info("Loaded mesm-tts voice=%s model=%s threads=%d", MESM_VOICE, model_arg, threads)
+            return _mesm_instance
+        except Exception as exc:
+            _mesm_load_failed = True
+            logger.warning("Failed to load mesm-tts: %s", exc)
+            return None
+
+
+def _float32_to_wav_bytes(audio: np.ndarray, sample_rate: int = MESM_SAMPLE_RATE) -> bytes:
+    pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).round().astype("<i2")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm.tobytes())
+    return buf.getvalue()
+
+
+def synthesize_mesm_wav(text: str) -> bytes | None:
+    """Synthesize speech locally using mesm-tts on CPU (returns WAV bytes)."""
+    spoken = clean_text_for_speech(text)
+    if not spoken:
+        return None
+    engine = get_mesm_tts()
+    if engine is None:
         return None
     try:
-        mtime = DEFAULT_GEMINI_TTS_KEY_FILE.stat().st_mtime
-    except OSError:
-        return _cached_key
-    with _key_lock:
-        if mtime != _cached_key_mtime:
-            val = DEFAULT_GEMINI_TTS_KEY_FILE.read_text(encoding="utf-8").strip()
-            _cached_key = val or None
-            _cached_key_mtime = mtime
-        return _cached_key
-
-
-def gemini_tts_available() -> bool:
-    if not get_gemini_tts_key():
-        return False
-    return time.monotonic() >= _gemini_cooldown_until
-
-
-def _trip_gemini_breaker(reason: str) -> None:
-    global _gemini_cooldown_until
-    _gemini_cooldown_until = time.monotonic() + _GEMINI_COOLDOWN_SEC
-    logger.warning("Gemini TTS circuit breaker tripped for %.0fs (%s)", _GEMINI_COOLDOWN_SEC, reason)
+        audio = engine.synth(spoken, speed=1.0)
+        if audio is None or len(audio) == 0:
+            return None
+        return _float32_to_wav_bytes(audio, sample_rate=MESM_SAMPLE_RATE)
+    except Exception as exc:
+        logger.warning("mesm-tts synthesis failed: %s", exc)
+        return None
 
 
 def get_piper_voice_path() -> Path:
@@ -111,31 +153,25 @@ def clean_text_for_speech(text: str) -> str:
     """Normalize text for natural TTS narration (markdown, IDs, emojis, symbols)."""
     if not text:
         return ""
-    # Markdown links [label](url) -> label
     cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
-    # Remove bold/italic/code/heading markers
     cleaned = re.sub(r"\*\*([^*]+)\*\*", r"\1", cleaned)
     cleaned = re.sub(r"__([^_]+)__", r"\1", cleaned)
     cleaned = re.sub(r"\*([^*\n]+)\*", r"\1", cleaned)
     cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
     cleaned = re.sub(r"^\s*#{1,6}\s+", "", cleaned, flags=re.M)
-    # Strip numbered/bullet list prefixes
     cleaned = re.sub(r"^\s*(?:\d+\.|[-*•])\s+", "", cleaned, flags=re.M)
-    # Remove parenthetical raw catalog IDs like (dish D0011) or (R045)
     cleaned = re.sub(r"\(\s*(?:dish|restaurant|id)?\s*[RD]\d{3,4}\s*\)", "", cleaned, flags=re.I)
     cleaned = re.sub(r"\b[RD]\d{3,4}\b", "", cleaned)
-    # Currency & underscores
     cleaned = re.sub(r"₹\s*(\d)", r"rupees \1", cleaned)
     cleaned = cleaned.replace("₹", " rupees ")
     cleaned = cleaned.replace("_", " ")
-    # Strip emojis & decorative symbols
     cleaned = _EMOJI_RE.sub(" ", cleaned)
     cleaned = re.sub(r"[*_`#]+", "", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
 
 
-def _split_into_chunks(text: str, max_chars: int = CHUNK_CHAR_LIMIT) -> list[str]:
+def _split_into_chunks(text: str, max_chars: int = 360) -> list[str]:
     """Split text on sentence boundaries so long replies are never cut off mid-sentence."""
     if len(text) <= max_chars:
         return [text]
@@ -147,9 +183,7 @@ def _split_into_chunks(text: str, max_chars: int = CHUNK_CHAR_LIMIT) -> list[str
         if not sent:
             continue
         if len(sent) > max_chars:
-            # Split long single sentence on commas/spaces
-            words = sent.split()
-            for w in words:
+            for w in sent.split():
                 candidate = f"{current} {w}".strip()
                 if len(candidate) <= max_chars:
                     current = candidate
@@ -166,144 +200,6 @@ def _split_into_chunks(text: str, max_chars: int = CHUNK_CHAR_LIMIT) -> list[str
     if current:
         chunks.append(current)
     return chunks
-
-
-def _pcm16_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 24000) -> bytes:
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        wf.writeframes(pcm_bytes)
-    return buf.getvalue()
-
-
-def _extract_gemini_pcm(data: dict[str, Any]) -> tuple[bytes, int] | None:
-    candidates = data.get("candidates") or []
-    if not candidates:
-        logger.warning("Gemini TTS returned no candidates (promptFeedback=%s)", data.get("promptFeedback"))
-        return None
-    cand = candidates[0]
-    parts = (cand.get("content") or {}).get("parts") or []
-    for part in parts:
-        inline = part.get("inlineData")
-        if inline and inline.get("data"):
-            pcm_bytes = base64.b64decode(inline["data"])
-            mime = str(inline.get("mimeType", ""))
-            sample_rate = 24000
-            m = re.search(r"rate\s*=\s*(\d+)", mime, re.I)
-            if m:
-                sample_rate = int(m.group(1))
-            return pcm_bytes, sample_rate
-    logger.warning("Gemini TTS returned no inlineData audio (finishReason=%s)", cand.get("finishReason"))
-    return None
-
-
-async def synthesize_gemini_wav_async(text: str, timeout: float = 45.0) -> bytes | None:
-    """Async Gemini TTS synthesis with chunking and x-goog-api-key header."""
-    api_key = get_gemini_tts_key()
-    if not api_key:
-        return None
-    if time.monotonic() < _gemini_cooldown_until:
-        return None
-
-    spoken = clean_text_for_speech(text)
-    if not spoken:
-        return None
-
-    chunks = _split_into_chunks(spoken, CHUNK_CHAR_LIMIT)
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_TTS_MODEL}:generateContent"
-    headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
-    all_pcm = bytearray()
-    sample_rate = 24000
-
-    try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            for chunk in chunks:
-                payload = {
-                    "contents": [{"parts": [{"text": chunk}]}],
-                    "generationConfig": {
-                        "responseModalities": ["AUDIO"],
-                        "speechConfig": {
-                            "voiceConfig": {
-                                "prebuiltVoiceConfig": {"voiceName": GEMINI_TTS_VOICE},
-                            }
-                        },
-                    },
-                }
-                resp = await client.post(url, headers=headers, json=payload)
-                if resp.status_code == 429:
-                    _trip_gemini_breaker("HTTP 429 rate limit")
-                    return None
-                if resp.status_code != 200:
-                    logger.warning("Gemini TTS HTTP %s: %s", resp.status_code, resp.text[:300])
-                    return None
-                extracted = _extract_gemini_pcm(resp.json())
-                if extracted is None:
-                    return None
-                pcm_bytes, sample_rate = extracted
-                all_pcm.extend(pcm_bytes)
-        if not all_pcm:
-            return None
-        return _pcm16_to_wav_bytes(bytes(all_pcm), sample_rate=sample_rate)
-    except httpx.TimeoutException:
-        _trip_gemini_breaker("timeout")
-        return None
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        logger.warning("Gemini TTS failed: %s", exc)
-        return None
-
-
-def synthesize_gemini_wav(text: str, timeout: float = 45.0) -> bytes | None:
-    """Synchronous wrapper kept for tests/scripts."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(synthesize_gemini_wav_async(text, timeout=timeout))
-    # Fallback when called inside a running loop without await
-    api_key = get_gemini_tts_key()
-    if not api_key or time.monotonic() < _gemini_cooldown_until:
-        return None
-    spoken = clean_text_for_speech(text)
-    if not spoken:
-        return None
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_TTS_MODEL}:generateContent"
-    headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
-    all_pcm = bytearray()
-    sample_rate = 24000
-    try:
-        with httpx.Client(timeout=timeout) as client:
-            for chunk in _split_into_chunks(spoken, CHUNK_CHAR_LIMIT):
-                payload = {
-                    "contents": [{"parts": [{"text": chunk}]}],
-                    "generationConfig": {
-                        "responseModalities": ["AUDIO"],
-                        "speechConfig": {
-                            "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": GEMINI_TTS_VOICE}}
-                        },
-                    },
-                }
-                resp = client.post(url, headers=headers, json=payload)
-                if resp.status_code == 429:
-                    _trip_gemini_breaker("HTTP 429 rate limit")
-                    return None
-                if resp.status_code != 200:
-                    logger.warning("Gemini TTS HTTP %s: %s", resp.status_code, resp.text[:300])
-                    return None
-                extracted = _extract_gemini_pcm(resp.json())
-                if extracted is None:
-                    return None
-                pcm_bytes, sample_rate = extracted
-                all_pcm.extend(pcm_bytes)
-        return _pcm16_to_wav_bytes(bytes(all_pcm), sample_rate=sample_rate) if all_pcm else None
-    except httpx.TimeoutException:
-        _trip_gemini_breaker("timeout")
-        return None
-    except Exception as exc:
-        logger.warning("Gemini TTS failed: %s", exc)
-        return None
 
 
 def piper_available() -> bool:
@@ -352,9 +248,14 @@ def synthesize_wav(text: str) -> bytes | None:
     return buf.getvalue()
 
 
+def gemini_tts_available() -> bool:
+    """Disabled as primary per user request (local mesm-tts is primary)."""
+    return False
+
+
 def preferred_tts_engine() -> str:
-    if gemini_tts_available():
-        return "gemini"
+    if mesm_tts_available():
+        return "mesm-tts"
     if piper_available():
         return "piper"
     return "browser"
@@ -376,8 +277,8 @@ def _cache_put(key: str, value: tuple[bytes, str]) -> None:
             _tts_cache.popitem(last=False)
 
 
-def _gemini_cache_key(spoken: str) -> str:
-    return hashlib.sha256(f"gemini:{GEMINI_TTS_MODEL}:{GEMINI_TTS_VOICE}:{spoken}".encode("utf-8")).hexdigest()
+def _mesm_cache_key(spoken: str) -> str:
+    return hashlib.sha256(f"mesm:{MESM_VOICE}:{MESM_MODEL}:{spoken}".encode("utf-8")).hexdigest()
 
 
 def _piper_cache_key(spoken: str) -> str:
@@ -385,41 +286,35 @@ def _piper_cache_key(spoken: str) -> str:
 
 
 async def synthesize_with_fallback_async(text: str) -> tuple[bytes | None, str, bool]:
-    """Try separate-namespace cache -> Gemini TTS -> Piper TTS -> browser fallback.
-
-    Deduplicates concurrent identical requests so only one upstream Gemini call runs.
-    Returns (wav_bytes_or_none, engine_name, cache_hit).
-    """
+    """Try cache -> mesm-tts (local CPU ONNX) -> Piper TTS -> browser fallback."""
     spoken = clean_text_for_speech(text)
     if not spoken:
         return None, "browser", False
 
-    gkey = _gemini_cache_key(spoken)
-    cached = _cache_get(gkey)
+    mkey = _mesm_cache_key(spoken)
+    cached = _cache_get(mkey)
     if cached is not None:
-        logger.info("TTS cache HIT (gemini, bytes=%d)", len(cached[0]))
+        logger.info("TTS cache HIT (mesm-tts, bytes=%d)", len(cached[0]))
         return cached[0], cached[1], True
 
-    # Deduplicate in-flight synthesis for identical text
-    existing_fut = _inflight.get(gkey)
+    existing_fut = _inflight.get(mkey)
     if existing_fut is not None:
         wav, eng, _ = await asyncio.shield(existing_fut)
         return wav, eng, True
 
     loop = asyncio.get_running_loop()
     fut: asyncio.Future[tuple[bytes | None, str, bool]] = loop.create_future()
-    _inflight[gkey] = fut
+    _inflight[mkey] = fut
 
     try:
-        if gemini_tts_available():
-            wav = await synthesize_gemini_wav_async(spoken)
+        if mesm_tts_available():
+            wav = await asyncio.to_thread(synthesize_mesm_wav, spoken)
             if wav:
-                _cache_put(gkey, (wav, "gemini"))
-                res = (wav, "gemini", False)
+                _cache_put(mkey, (wav, "mesm-tts"))
+                res = (wav, "mesm-tts", False)
                 fut.set_result(res)
                 return res
 
-        # Separate namespace for Piper so fallback never poisons the Gemini cache
         if piper_available():
             pkey = _piper_cache_key(spoken)
             pcached = _cache_get(pkey)
@@ -445,7 +340,7 @@ async def synthesize_with_fallback_async(text: str) -> tuple[bytes | None, str, 
             fut.set_exception(exc)
         raise
     finally:
-        _inflight.pop(gkey, None)
+        _inflight.pop(mkey, None)
 
 
 def synthesize_with_fallback(text: str) -> tuple[bytes | None, str]:
@@ -454,16 +349,16 @@ def synthesize_with_fallback(text: str) -> tuple[bytes | None, str]:
     if not spoken:
         return None, "browser"
 
-    gkey = _gemini_cache_key(spoken)
-    cached = _cache_get(gkey)
+    mkey = _mesm_cache_key(spoken)
+    cached = _cache_get(mkey)
     if cached is not None:
         return cached
 
-    if gemini_tts_available():
-        wav = synthesize_gemini_wav(spoken)
+    if mesm_tts_available():
+        wav = synthesize_mesm_wav(spoken)
         if wav:
-            _cache_put(gkey, (wav, "gemini"))
-            return wav, "gemini"
+            _cache_put(mkey, (wav, "mesm-tts"))
+            return wav, "mesm-tts"
 
     if piper_available():
         pkey = _piper_cache_key(spoken)

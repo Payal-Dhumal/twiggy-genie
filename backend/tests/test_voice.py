@@ -31,18 +31,18 @@ def test_short_pcm_returns_empty():
 def test_tts_cache_avoids_duplicate_calls(monkeypatch):
     calls = {"n": 0}
 
-    def fake_gemini(text: str, timeout: float = 45.0):
+    def fake_mesm(text: str):
         calls["n"] += 1
         return b"RIFFfakewav"
 
-    monkeypatch.setattr(tts, "gemini_tts_available", lambda: True)
-    monkeypatch.setattr(tts, "synthesize_gemini_wav", fake_gemini)
+    monkeypatch.setattr(tts, "mesm_tts_available", lambda: True)
+    monkeypatch.setattr(tts, "synthesize_mesm_wav", fake_mesm)
 
     unique_phrase = "Cache test phrase for Twiggy Genie 12345"
     wav1, eng1 = tts.synthesize_with_fallback(unique_phrase)
     wav2, eng2 = tts.synthesize_with_fallback(unique_phrase)
-    assert wav1 == b"RIFFfakewav" and eng1 == "gemini"
-    assert wav2 == b"RIFFfakewav" and eng2 == "gemini"
+    assert wav1 == b"RIFFfakewav" and eng1 == "mesm-tts"
+    assert wav2 == b"RIFFfakewav" and eng2 == "mesm-tts"
     assert calls["n"] == 1
 
 
@@ -53,7 +53,7 @@ def test_voice_status_and_ws_controls(test_db_url):
         assert st.status_code == 200
         body = st.json()
         assert "stt_engine" in body
-        assert body["tts_engine"] in ("gemini", "piper", "browser")
+        assert body["tts_engine"] in ("mesm-tts", "piper", "browser")
 
         # Unauthenticated WebSocket rejected with 4401
         try:
