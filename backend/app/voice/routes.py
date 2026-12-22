@@ -56,7 +56,8 @@ def voice_status():
     return {
         "stt_engine": "faster-whisper" if stt.stt_available() else "unavailable",
         "stt_model": stt._model_name,
-        "tts_engine": "piper" if tts.piper_available() else "browser",
+        "tts_engine": tts.preferred_tts_engine(),
+        "gemini_tts_configured": tts.gemini_tts_available(),
         "piper_voice_path": str(tts.get_piper_voice_path()),
         "piper_model_present": tts.get_piper_voice_path().exists(),
     }
@@ -145,12 +146,10 @@ async def voice_ws(websocket: WebSocket):
                 return
 
             await send_json({"type": "status", "state": "speaking"})
-            spoken_wav = None
-            if tts.piper_available():
-                spoken_wav = await asyncio.to_thread(tts.synthesize_wav, reply_text)
+            spoken_wav, active_tts = await asyncio.to_thread(tts.synthesize_with_fallback, reply_text)
 
             if spoken_wav:
-                await send_json({"type": "tts_start", "engine": "piper", "text": reply_text})
+                await send_json({"type": "tts_start", "engine": active_tts, "text": reply_text})
                 await send_bytes(spoken_wav)
                 await send_json({"type": "tts_end"})
             else:
@@ -165,7 +164,7 @@ async def voice_ws(websocket: WebSocket):
             await send_json({"type": "error", "message": f"Voice turn failed: {exc}"})
             await send_json({"type": "status", "state": "listening"})
 
-    tts_engine = "piper" if tts.piper_available() else "browser"
+    tts_engine = tts.preferred_tts_engine()
     await send_json(
         {
             "type": "ready",

@@ -20,6 +20,7 @@ import type { Cart, ChatMessage, Order, PreviewOrder, Profile, ToolTraceItem } f
 import { OrderTracker } from "./OrderTracker";
 import { SafeMarkdown } from "./SafeMarkdown";
 import { VoiceCallBar } from "./VoiceCallBar";
+import { CookingIndicator } from "./CookingIndicator";
 
 interface DishOption {
   id: string;
@@ -770,7 +771,7 @@ export function ChatView({ profile }: { profile: Profile }) {
                     ) : foodCards.length > 0 ? (
                       <p className="text-sm text-slate-700">Here are some matching options for you:</p>
                     ) : busy ? (
-                      <span className="text-slate-400">Thinking...</span>
+                      <CookingIndicator />
                     ) : null
                   ) : (
                     m.content

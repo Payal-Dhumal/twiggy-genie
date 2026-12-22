@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Mic, MicOff, PhoneOff, Radio, Square } from "lucide-react";
+import { CookingIndicator } from "./CookingIndicator";
 
 export type VoiceCallState =
   | "connecting"
@@ -8,6 +9,7 @@ export type VoiceCallState =
   | "thinking"
   | "speaking"
   | "muted"
+  | "auto_muted"
   | "interrupted"
   | "error";
 
@@ -23,6 +25,7 @@ const TARGET_SAMPLE_RATE = 16000;
 const SPEECH_RMS_THRESHOLD = 0.022;
 const INTERRUPT_RMS_THRESHOLD = 0.045;
 const SILENCE_MS_TO_END = 1100;
+const IDLE_MS_TO_AUTO_MUTE = 4000;
 
 function downsampleToInt16(buffer: Float32Array, inputRate: number, targetRate: number): Int16Array {
   if (inputRate === targetRate) {
@@ -67,8 +70,10 @@ export function VoiceCallBar({
 }: VoiceCallBarProps) {
   const [state, setState] = useState<VoiceCallState>("connecting");
   const [muted, setMuted] = useState(false);
+  const [autoMuted, setAutoMuted] = useState(false);
+  const [micFlash, setMicFlash] = useState(false);
   const [elapsed, setElapsed] = useState(0);
-  const [ttsEngine, setTtsEngine] = useState<"piper" | "browser">("browser");
+  const [ttsEngine, setTtsEngine] = useState<"gemini" | "piper" | "browser">("gemini");
 
   const wsRef = useRef<WebSocket | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -76,11 +81,37 @@ export function VoiceCallBar({
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const currentAudioRef = useRef<HTMLAudioElement | null>(null);
   const mutedRef = useRef(false);
+  const autoMutedRef = useRef(false);
+  const stateRef = useRef<VoiceCallState>("connecting");
   const isSpeakingRef = useRef(false);
   const inSpeechRef = useRef(false);
-  const lastVoiceAtRef = useRef(0);
+  const lastVoiceAtRef = useRef(performance.now());
   const speechStartedAtRef = useRef(0);
   const closedRef = useRef(false);
+  const pendingAutoReactivateRef = useRef(false);
+
+  const setCallState = useCallback((next: VoiceCallState) => {
+    stateRef.current = next;
+    setState(next);
+  }, []);
+
+  const flashMicActive = useCallback(() => {
+    setMicFlash(true);
+    setTimeout(() => setMicFlash(false), 1600);
+  }, []);
+
+  const activateMic = useCallback(() => {
+    mutedRef.current = false;
+    autoMutedRef.current = false;
+    setMuted(false);
+    setAutoMuted(false);
+    lastVoiceAtRef.current = performance.now();
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: "mute", muted: false }));
+    }
+    setCallState("listening");
+    flashMicActive();
+  }, [flashMicActive, setCallState]);
 
   const stopPlayback = useCallback(() => {
     if (currentAudioRef.current) {
@@ -99,8 +130,8 @@ export function VoiceCallBar({
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: "interrupt" }));
     }
-    setState(mutedRef.current ? "muted" : "listening");
-  }, [stopPlayback]);
+    activateMic();
+  }, [activateMic, stopPlayback]);
 
   const cleanup = useCallback(() => {
     if (closedRef.current) return;
@@ -133,16 +164,19 @@ export function VoiceCallBar({
   }, [cleanup, onEnd]);
 
   const toggleMute = () => {
-    const next = !muted;
-    setMuted(next);
-    mutedRef.current = next;
-    if (next) {
-      inSpeechRef.current = false;
+    if (muted || autoMuted) {
+      activateMic();
+      return;
     }
+    setMuted(true);
+    setAutoMuted(false);
+    mutedRef.current = true;
+    autoMutedRef.current = false;
+    inSpeechRef.current = false;
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: "mute", muted: next }));
+      wsRef.current.send(JSON.stringify({ type: "mute", muted: true }));
     }
-    setState(next ? "muted" : "listening");
+    setCallState("muted");
   };
 
   useEffect(() => {
@@ -160,29 +194,36 @@ export function VoiceCallBar({
 
     ws.onmessage = async (evt) => {
       if (evt.data instanceof ArrayBuffer) {
-        // Piper WAV audio bytes
+        // Gemini / Piper WAV audio bytes
         stopPlayback();
+        pendingAutoReactivateRef.current = true;
         const blob = new Blob([evt.data], { type: "audio/wav" });
         const url = URL.createObjectURL(blob);
         const audio = new Audio(url);
         currentAudioRef.current = audio;
         isSpeakingRef.current = true;
+        setCallState("speaking");
         audio.onended = () => {
           URL.revokeObjectURL(url);
           if (currentAudioRef.current === audio) {
             currentAudioRef.current = null;
           }
           isSpeakingRef.current = false;
-          setState(mutedRef.current ? "muted" : "listening");
+          pendingAutoReactivateRef.current = false;
+          activateMic();
         };
         audio.onerror = () => {
           URL.revokeObjectURL(url);
           isSpeakingRef.current = false;
+          pendingAutoReactivateRef.current = false;
+          activateMic();
         };
         try {
           await audio.play();
         } catch {
           isSpeakingRef.current = false;
+          pendingAutoReactivateRef.current = false;
+          activateMic();
         }
         return;
       }
@@ -196,15 +237,37 @@ export function VoiceCallBar({
 
       switch (msg.type) {
         case "ready":
-          if (msg.tts === "piper" || msg.tts === "browser") {
+          if (msg.tts === "gemini" || msg.tts === "piper" || msg.tts === "browser") {
             setTtsEngine(msg.tts);
           }
-          setState("listening");
+          lastVoiceAtRef.current = performance.now();
+          setCallState("listening");
           break;
         case "status":
-          if (msg.state === "speaking") isSpeakingRef.current = true;
-          if (msg.state === "listening" || msg.state === "interrupted") isSpeakingRef.current = false;
-          setState(mutedRef.current && msg.state === "listening" ? "muted" : msg.state);
+          if (msg.state === "speaking") {
+            isSpeakingRef.current = true;
+            setCallState("speaking");
+          } else if (msg.state === "thinking" || msg.state === "transcribing") {
+            pendingAutoReactivateRef.current = true;
+            setCallState(msg.state);
+          } else if (msg.state === "listening") {
+            // Only auto-reactivate when not actively playing audio
+            if (!isSpeakingRef.current && !currentAudioRef.current) {
+              if (pendingAutoReactivateRef.current) {
+                pendingAutoReactivateRef.current = false;
+                activateMic();
+              } else if (!mutedRef.current && !autoMutedRef.current) {
+                lastVoiceAtRef.current = performance.now();
+                setCallState("listening");
+              }
+            }
+          } else if (msg.state === "interrupted") {
+            isSpeakingRef.current = false;
+            pendingAutoReactivateRef.current = false;
+            activateMic();
+          } else if (msg.state === "muted") {
+            setCallState(autoMutedRef.current ? "auto_muted" : "muted");
+          }
           break;
         case "transcript":
           if (msg.role === "user" && msg.text) {
@@ -215,14 +278,20 @@ export function VoiceCallBar({
           onGenieEvent(msg.event, msg.data);
           break;
         case "tts_start":
+          if (msg.engine === "gemini" || msg.engine === "piper" || msg.engine === "browser") {
+            setTtsEngine(msg.engine);
+          }
           if (msg.engine === "browser" && msg.text && "speechSynthesis" in window) {
             stopPlayback();
+            pendingAutoReactivateRef.current = true;
             const utter = new SpeechSynthesisUtterance(String(msg.text).replace(/[*#`]/g, ""));
             utter.rate = 1.05;
             isSpeakingRef.current = true;
+            setCallState("speaking");
             utter.onend = () => {
               isSpeakingRef.current = false;
-              setState(mutedRef.current ? "muted" : "listening");
+              pendingAutoReactivateRef.current = false;
+              activateMic();
             };
             window.speechSynthesis.speak(utter);
           }
@@ -234,7 +303,7 @@ export function VoiceCallBar({
     };
 
     ws.onerror = () => {
-      setState("error");
+      setCallState("error");
       onError("Could not connect voice call WebSocket.");
     };
 
@@ -245,7 +314,7 @@ export function VoiceCallBar({
       }
     };
 
-    // Start microphone capture with VAD & barge-in
+    // Start microphone capture with VAD, 4s auto-mute, and barge-in
     (async () => {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
@@ -267,7 +336,7 @@ export function VoiceCallBar({
         processorRef.current = processor;
 
         processor.onaudioprocess = (e) => {
-          if (closedRef.current || mutedRef.current) return;
+          if (closedRef.current) return;
           if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
 
           const input = e.inputBuffer.getChannelData(0);
@@ -279,12 +348,14 @@ export function VoiceCallBar({
           const now = performance.now();
 
           // Barge-in: if user speaks clearly while Genie is speaking, interrupt immediately!
-          if (isSpeakingRef.current && rms > INTERRUPT_RMS_THRESHOLD) {
+          if (isSpeakingRef.current && rms > INTERRUPT_RMS_THRESHOLD && !mutedRef.current) {
             sendInterrupt();
             inSpeechRef.current = true;
             speechStartedAtRef.current = now;
             lastVoiceAtRef.current = now;
           }
+
+          if (mutedRef.current || autoMutedRef.current) return;
 
           if (rms > SPEECH_RMS_THRESHOLD) {
             if (!inSpeechRef.current) {
@@ -292,6 +363,18 @@ export function VoiceCallBar({
               speechStartedAtRef.current = now;
             }
             lastVoiceAtRef.current = now;
+          } else if (
+            !inSpeechRef.current &&
+            !isSpeakingRef.current &&
+            stateRef.current === "listening" &&
+            now - lastVoiceAtRef.current > IDLE_MS_TO_AUTO_MUTE
+          ) {
+            // 4 seconds of silence -> auto-mute mic with visual feedback
+            autoMutedRef.current = true;
+            setAutoMuted(true);
+            setCallState("auto_muted");
+            wsRef.current.send(JSON.stringify({ type: "mute", muted: true }));
+            return;
           }
 
           if (inSpeechRef.current) {
@@ -323,39 +406,65 @@ export function VoiceCallBar({
     return () => {
       cleanup();
     };
-  }, [cleanup, conversationId, handleEnd, onEnd, onError, onGenieEvent, onUserTranscript, sendInterrupt, stopPlayback]);
+  }, [
+    activateMic,
+    cleanup,
+    conversationId,
+    handleEnd,
+    onEnd,
+    onError,
+    onGenieEvent,
+    onUserTranscript,
+    sendInterrupt,
+    setCallState,
+    stopPlayback,
+  ]);
 
-  const statusLabel: Record<VoiceCallState, string> = {
-    connecting: "Connecting...",
-    listening: "Listening...",
-    transcribing: "Hearing you...",
-    thinking: "Thinking...",
-    speaking: "Genie speaking...",
-    muted: "Muted",
-    interrupted: "Listening...",
-    error: "Connection error",
-  };
+  const ttsBadge =
+    ttsEngine === "gemini" ? "Gemini TTS" : ttsEngine === "piper" ? "Piper TTS" : "Browser TTS";
 
   return (
     <div className="px-4 py-2.5 bg-gradient-to-r from-twiggy-600 to-orange-500 text-white flex flex-wrap items-center justify-between gap-2 shadow-sm">
       <div className="flex items-center gap-2.5">
         <span
-          className={`w-2.5 h-2.5 rounded-full ${
+          className={`w-2.5 h-2.5 rounded-full transition-all ${
             state === "listening"
-              ? "bg-emerald-300 animate-pulse"
+              ? micFlash
+                ? "bg-emerald-300 ring-4 ring-emerald-300/50 animate-pulse"
+                : "bg-emerald-300 animate-pulse"
               : state === "speaking"
               ? "bg-white animate-pulse"
-              : state === "muted"
-              ? "bg-amber-200"
+              : state === "auto_muted" || state === "muted"
+              ? "bg-amber-300"
               : "bg-orange-200"
           }`}
         />
         <div className="flex items-center gap-2 text-xs font-semibold">
           <Radio className="w-3.5 h-3.5" />
-          <span>{statusLabel[state]}</span>
+          {state === "thinking" || state === "transcribing" ? (
+            <CookingIndicator variant="onOrange" />
+          ) : (
+            <span>
+              {state === "connecting"
+                ? "Connecting..."
+                : state === "listening"
+                ? micFlash
+                  ? "Mic reactivated — Listening!"
+                  : "Listening..."
+                : state === "speaking"
+                ? "Genie speaking..."
+                : state === "auto_muted"
+                ? "Mic auto-muted (4s idle)"
+                : state === "muted"
+                ? "Muted"
+                : state === "interrupted"
+                ? "Listening..."
+                : "Connection error"}
+            </span>
+          )}
           <span className="font-mono text-orange-100">{formatDuration(elapsed)}</span>
           <span className="hidden sm:inline px-1.5 py-0.5 rounded bg-white/15 text-[10px] font-medium">
-            {ttsEngine === "piper" ? "Piper TTS" : "Browser TTS"}
+            {ttsBadge}
           </span>
         </div>
       </div>
@@ -376,11 +485,11 @@ export function VoiceCallBar({
           type="button"
           onClick={toggleMute}
           className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1 transition ${
-            muted ? "bg-amber-200 text-amber-900" : "bg-white/20 hover:bg-white/30 text-white"
+            muted || autoMuted ? "bg-amber-200 text-amber-900" : "bg-white/20 hover:bg-white/30 text-white"
           }`}
         >
-          {muted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
-          {muted ? "Unmute" : "Mute"}
+          {muted || autoMuted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+          {muted || autoMuted ? "Unmute" : "Mute"}
         </button>
         <button
           type="button"
