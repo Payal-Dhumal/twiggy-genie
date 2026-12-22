@@ -81,23 +81,24 @@ export function SafeMarkdown({ content }: { content: string }) {
       continue;
     }
 
-    // Numbered list or bullet list (group consecutive lines, supporting nested indentation)
+    // Numbered list or bullet list (preserve actual source number, handle nested indentation)
     const isOrdered = /^\d+\.\s+/.test(trimmed);
     const isUnordered = /^[-*•]\s+/.test(trimmed);
     if (isOrdered || isUnordered) {
-      const items: { indent: number; ordered: boolean; text: string; lineIdx: number }[] = [];
+      const items: { indent: number; ordered: boolean; label: string; text: string; lineIdx: number }[] = [];
       while (i < lines.length) {
         const l = lines[i];
         const t = l.trim();
         if (!t) break;
-        const oMatch = /^\d+\.\s+(.*)$/.exec(t);
+        const oMatch = /^(\d+)\.\s+(.*)$/.exec(t);
         const uMatch = /^[-*•]\s+(.*)$/.exec(t);
         if (!oMatch && !uMatch) break;
         const leadingSpaces = l.length - l.trimStart().length;
         items.push({
           indent: leadingSpaces >= 2 ? 1 : 0,
           ordered: Boolean(oMatch),
-          text: (oMatch ? oMatch[1] : uMatch![1]),
+          label: oMatch ? `${oMatch[1]}.` : "•",
+          text: oMatch ? oMatch[2] : uMatch![1],
           lineIdx: i,
         });
         i++;
@@ -110,8 +111,8 @@ export function SafeMarkdown({ content }: { content: string }) {
               key={`li-${item.lineIdx}-${idx}`}
               className={`flex gap-2 leading-relaxed ${item.indent > 0 ? "pl-5 text-[13px] text-slate-700" : ""}`}
             >
-              <span className="shrink-0 font-medium text-twiggy-600 select-none">
-                {item.ordered ? `${items.slice(0, idx + 1).filter((x) => x.ordered && x.indent === item.indent).length}.` : "•"}
+              <span className="shrink-0 font-semibold text-twiggy-600 select-none min-w-[1.25rem]">
+                {item.label}
               </span>
               <div className="min-w-0 flex-1">{renderInline(item.text, `li-${item.lineIdx}`)}</div>
             </div>

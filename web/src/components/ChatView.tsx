@@ -13,6 +13,105 @@ import type { Cart, ChatMessage, Order, PreviewOrder, Profile, ToolTraceItem } f
 import { OrderTracker } from "./OrderTracker";
 import { SafeMarkdown } from "./SafeMarkdown";
 
+interface DishOption {
+  id: string;
+  name: string;
+  price: number;
+  spice_level: number;
+  rating: number;
+  allergens?: string[];
+  veg_type?: string;
+}
+
+interface RestaurantOption {
+  id: string;
+  name: string;
+  rating: number;
+  eta_minutes: number;
+  is_open: boolean;
+  dishes: DishOption[];
+}
+
+function extractOptionsFromTrace(trace?: ToolTraceItem[]): RestaurantOption[] {
+  if (!trace || !trace.length) return [];
+  for (let i = trace.length - 1; i >= 0; i--) {
+    const t = trace[i];
+    if (!t.ok || !t.result || typeof t.result !== "object") continue;
+    const res = t.result as Record<string, any>;
+    if (t.name === "search_restaurants" && Array.isArray(res.restaurants)) {
+      return res.restaurants
+        .filter((r: any) => r && r.is_open && Array.isArray(r.matching_dishes) && r.matching_dishes.length > 0)
+        .slice(0, 5)
+        .map((r: any) => ({
+          id: r.id,
+          name: r.name,
+          rating: r.rating,
+          eta_minutes: r.eta_minutes,
+          is_open: Boolean(r.is_open),
+          dishes: r.matching_dishes.slice(0, 3),
+        }));
+    }
+    if (t.name === "get_menu" && Array.isArray(res.dishes) && res.dishes.length > 0) {
+      return [
+        {
+          id: res.restaurant_id,
+          name: res.restaurant_name,
+          rating: res.rating,
+          eta_minutes: res.eta_minutes,
+          is_open: Boolean(res.is_open),
+          dishes: res.dishes.slice(0, 6),
+        },
+      ];
+    }
+  }
+  return [];
+}
+
+function QuickSelectCards({
+  options,
+  disabled,
+  onSelect,
+}: {
+  options: RestaurantOption[];
+  disabled: boolean;
+  onSelect: (rest: RestaurantOption, dish: DishOption) => void;
+}) {
+  if (!options.length) return null;
+  return (
+    <div className="mt-3 space-y-2">
+      <div className="text-[11px] font-medium text-slate-500 uppercase tracking-wide">
+        Click an option to order
+      </div>
+      <div className="grid gap-2">
+        {options.map((r) => (
+          <div key={r.id} className="rounded-xl border border-slate-200 bg-white p-2.5 space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-slate-900">{r.name}</span>
+              <span className="text-slate-500">
+                ★ {r.rating} · {r.eta_minutes} min
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {r.dishes.map((d) => (
+                <button
+                  key={d.id}
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => onSelect(r, d)}
+                  className="text-left px-2.5 py-1.5 rounded-lg border border-orange-200 bg-orange-50/60 hover:bg-orange-100 hover:border-twiggy-500 transition text-xs disabled:opacity-50"
+                >
+                  <span className="font-medium text-slate-800">{d.name}</span>
+                  <span className="ml-1.5 font-semibold text-twiggy-700">₹{d.price}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function ToolTraceBlock({ trace }: { trace: ToolTraceItem[] }) {
   const [open, setOpen] = useState(false);
   if (!trace.length) return null;
@@ -276,6 +375,17 @@ export function ChatView({ profile }: { profile: Profile }) {
                   ) : null
                 ) : (
                   m.content
+                )}
+                {m.role === "assistant" && m.tool_trace && (
+                  <QuickSelectCards
+                    options={extractOptionsFromTrace(m.tool_trace)}
+                    disabled={busy}
+                    onSelect={(rest, dish) =>
+                      sendTurn({
+                        message: `Add 1x ${dish.name} from ${rest.name} (dish ${dish.id}) to my cart and show me the preview`,
+                      })
+                    }
+                  />
                 )}
                 {m.role === "assistant" && m.tool_trace && <ToolTraceBlock trace={m.tool_trace} />}
                 {m.role === "assistant" && m.meta?.tool_calls !== undefined && (
