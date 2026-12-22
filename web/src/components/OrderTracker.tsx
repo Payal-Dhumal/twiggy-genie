@@ -33,7 +33,7 @@ export function OrderTracker({
       </div>
 
       <div className="space-y-1.5">
-        {order.timeline.map((t) => (
+        {(order.timeline ?? []).map((t) => (
           <div key={t.stage} className="flex items-center gap-2 text-xs">
             {t.stage === "CANCELLED" ? (
               <XCircle className="w-3.5 h-3.5 text-red-500 shrink-0" />
@@ -51,7 +51,7 @@ export function OrderTracker({
       </div>
 
       <div className="text-xs text-slate-500 border-t border-slate-100 pt-2">
-        {order.items.map((i) => `${i.quantity}× ${i.name}`).join(", ")}
+        {(order.items ?? []).map((i) => `${i.quantity}× ${i.name}`).join(", ")}
       </div>
 
       {order.can_cancel && onCancel && (

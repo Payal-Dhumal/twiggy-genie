@@ -11,6 +11,7 @@ import {
 import { api, streamChat } from "../api";
 import type { Cart, ChatMessage, Order, PreviewOrder, Profile, ToolTraceItem } from "../types";
 import { OrderTracker } from "./OrderTracker";
+import { SafeMarkdown } from "./SafeMarkdown";
 
 function ToolTraceBlock({ trace }: { trace: ToolTraceItem[] }) {
   const [open, setOpen] = useState(false);
@@ -132,12 +133,23 @@ export function ChatView({ profile }: { profile: Profile }) {
           );
         },
         onCart: (c) => setCart(c),
-        onPreview: (p) => setPreview((p as PreviewOrder) || null),
+        onPreview: (p) => {
+          const candidate = p as PreviewOrder | null | undefined;
+          if (candidate && typeof candidate === "object" && candidate.confirmation_id && Array.isArray(candidate.items)) {
+            setPreview(candidate);
+          } else {
+            setPreview(null);
+          }
+        },
         onOrderStatus: (o) => {
-          setOrders((prev) => {
-            const rest = prev.filter((x) => x.order_id !== o.order_id);
-            return [o, ...rest];
-          });
+          if (o && Array.isArray(o.timeline) && Array.isArray(o.items)) {
+            setOrders((prev) => {
+              const rest = prev.filter((x) => x.order_id !== o.order_id);
+              return [o, ...rest];
+            });
+          } else {
+            api.listOrders().then(setOrders).catch(() => {});
+          }
         },
         onError: (msg) => setError(msg),
         onDone: (meta) => {
@@ -250,13 +262,21 @@ export function ChatView({ profile }: { profile: Profile }) {
           {messages.map((m) => (
             <div key={m.id} className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}>
               <div
-                className={`max-w-[85%] rounded-2xl px-4 py-2.5 text-sm whitespace-pre-wrap break-words ${
+                className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm break-words ${
                   m.role === "user"
-                    ? "bg-twiggy-500 text-white"
-                    : "bg-slate-100 text-slate-800 border border-slate-200"
+                    ? "bg-twiggy-500 text-white shadow-sm whitespace-pre-wrap"
+                    : "bg-slate-50 text-slate-800 border border-slate-200 shadow-sm"
                 }`}
               >
-                {m.content || (busy && m.role === "assistant" ? "Thinking..." : "")}
+                {m.role === "assistant" ? (
+                  m.content ? (
+                    <SafeMarkdown content={m.content} />
+                  ) : busy ? (
+                    <span className="text-slate-400">Thinking...</span>
+                  ) : null
+                ) : (
+                  m.content
+                )}
                 {m.role === "assistant" && m.tool_trace && <ToolTraceBlock trace={m.tool_trace} />}
                 {m.role === "assistant" && m.meta?.tool_calls !== undefined && (
                   <div className="mt-1.5 text-[10px] text-slate-400">
@@ -268,7 +288,7 @@ export function ChatView({ profile }: { profile: Profile }) {
             </div>
           ))}
 
-          {preview && (
+          {preview && preview.confirmation_id && Array.isArray(preview.items) && (
             <div className="rounded-xl border-2 border-twiggy-500 bg-orange-50/60 p-4 space-y-3">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-bold text-slate-900">Order Preview — {preview.restaurant_name}</h3>

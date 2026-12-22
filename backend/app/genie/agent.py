@@ -236,7 +236,12 @@ async def run_genie_turn(
                 f"for ₹{order_data['total']}. Estimated delivery: {order_data['eta_minutes']} mins."
             )
             yield _sse("preview", {})
-            yield _sse("order_status", order_data)
+            # Emit full tracked order (with timeline & items) so the UI tracker updates safely
+            track_res = await mcp_client.call_tool("track_order", {"order_id": order_data["order_id"]})
+            if track_res["ok"]:
+                yield _sse("order_status", track_res["data"])
+            else:
+                yield _sse("order_status", order_data)
             # Refresh cart (now empty)
             cart_res = await mcp_client.call_tool("view_cart", {})
             if cart_res["ok"]:
