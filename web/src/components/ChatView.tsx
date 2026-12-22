@@ -32,39 +32,71 @@ interface RestaurantOption {
   dishes: DishOption[];
 }
 
-function extractOptionsFromTrace(trace?: ToolTraceItem[]): RestaurantOption[] {
+function extractOptionsFromTrace(trace?: ToolTraceItem[], assistantContent?: string): RestaurantOption[] {
   if (!trace || !trace.length) return [];
+  const replyLower = (assistantContent || "").toLowerCase();
+
+  // Gather all restaurants/dishes returned by successful search_restaurants / get_menu calls
+  const allRestaurants: RestaurantOption[] = [];
   for (let i = trace.length - 1; i >= 0; i--) {
     const t = trace[i];
     if (!t.ok || !t.result || typeof t.result !== "object") continue;
     const res = t.result as Record<string, any>;
     if (t.name === "search_restaurants" && Array.isArray(res.restaurants)) {
-      return res.restaurants
-        .filter((r: any) => r && r.is_open && Array.isArray(r.matching_dishes) && r.matching_dishes.length > 0)
-        .slice(0, 5)
-        .map((r: any) => ({
-          id: r.id,
-          name: r.name,
-          rating: r.rating,
-          eta_minutes: r.eta_minutes,
-          is_open: Boolean(r.is_open),
-          dishes: r.matching_dishes.slice(0, 3),
-        }));
+      for (const r of res.restaurants) {
+        if (r && r.is_open && Array.isArray(r.matching_dishes) && r.matching_dishes.length > 0) {
+          allRestaurants.push({
+            id: r.id,
+            name: r.name,
+            rating: r.rating,
+            eta_minutes: r.eta_minutes,
+            is_open: Boolean(r.is_open),
+            dishes: r.matching_dishes,
+          });
+        }
+      }
+      break;
     }
     if (t.name === "get_menu" && Array.isArray(res.dishes) && res.dishes.length > 0) {
-      return [
-        {
-          id: res.restaurant_id,
-          name: res.restaurant_name,
-          rating: res.rating,
-          eta_minutes: res.eta_minutes,
-          is_open: Boolean(res.is_open),
-          dishes: res.dishes.slice(0, 6),
-        },
-      ];
+      allRestaurants.push({
+        id: res.restaurant_id,
+        name: res.restaurant_name,
+        rating: res.rating,
+        eta_minutes: res.eta_minutes,
+        is_open: Boolean(res.is_open),
+        dishes: res.dishes,
+      });
+      break;
     }
   }
-  return [];
+
+  // Only keep restaurants AND dishes that the assistant actually mentioned in its reply
+  if (!replyLower.trim()) return [];
+  const relevant: RestaurantOption[] = [];
+  const seenRestIds = new Set<string>();
+
+  for (const r of allRestaurants) {
+    if (seenRestIds.has(r.id)) continue;
+    if (!replyLower.includes(r.name.toLowerCase())) continue;
+
+    const seenDishNames = new Set<string>();
+    const matchedDishes: DishOption[] = [];
+    for (const d of r.dishes) {
+      const nameLow = d.name.toLowerCase();
+      if (!replyLower.includes(nameLow)) continue;
+      const dedupeKey = `${nameLow}|${d.price}`;
+      if (seenDishNames.has(dedupeKey)) continue;
+      seenDishNames.add(dedupeKey);
+      matchedDishes.push(d);
+    }
+
+    if (matchedDishes.length > 0) {
+      seenRestIds.add(r.id);
+      relevant.push({ ...r, dishes: matchedDishes });
+    }
+  }
+
+  return relevant;
 }
 
 function QuickSelectCards({
@@ -378,7 +410,7 @@ export function ChatView({ profile }: { profile: Profile }) {
                 )}
                 {m.role === "assistant" && m.tool_trace && (
                   <QuickSelectCards
-                    options={extractOptionsFromTrace(m.tool_trace)}
+                    options={extractOptionsFromTrace(m.tool_trace, m.content)}
                     disabled={busy}
                     onSelect={(rest, dish) =>
                       sendTurn({
