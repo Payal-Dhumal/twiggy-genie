@@ -51,7 +51,7 @@ _inflight: dict[str, asyncio.Future[tuple[bytes | None, str, bool]]] = {}
 
 # Circuit breaker for Gemini TTS on transient 429/timeout failures
 _gemini_cooldown_until: float = 0.0
-_GEMINI_COOLDOWN_SEC = 60.0
+_GEMINI_COOLDOWN_SEC = 15.0
 
 DEFAULT_VOICE_PATH = ROOT_DIR / "models" / "piper" / "en_US-lessac-medium.onnx"
 DEFAULT_GEMINI_TTS_KEY_FILE = ROOT_DIR / "gemini_tts_key.txt"

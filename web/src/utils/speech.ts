@@ -101,6 +101,8 @@ export function speakBrowserChunked(
     watchdog = setTimeout(done, ms);
   };
 
+  let startTimer: ReturnType<typeof setTimeout> | null = null;
+
   const speakNext = () => {
     if (finished || cancelledRef?.current) {
       done();
@@ -113,16 +115,28 @@ export function speakBrowserChunked(
     const chunk = chunks[idx++];
     const utter = new SpeechSynthesisUtterance(chunk);
     utter.rate = rate;
-    utter.onend = speakNext;
+    utter.lang = "en-US";
+    utter.onend = () => {
+      if (finished || cancelledRef?.current) {
+        done();
+        return;
+      }
+      speakNext();
+    };
     utter.onerror = done;
     armWatchdog(chunk);
     window.speechSynthesis.speak(utter);
   };
 
+  // Chrome bug: calling speak() synchronously after cancel() often drops the new utterance.
   window.speechSynthesis.cancel();
-  speakNext();
+  if (typeof window.speechSynthesis.resume === "function") {
+    window.speechSynthesis.resume();
+  }
+  startTimer = setTimeout(speakNext, 50);
 
   return () => {
+    if (startTimer) clearTimeout(startTimer);
     if (watchdog) clearTimeout(watchdog);
     finished = true;
     window.speechSynthesis.cancel();

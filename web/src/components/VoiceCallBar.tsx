@@ -308,7 +308,18 @@ export function VoiceCallBar({
         case "tts_start":
           if (msg.engine === "browser" && msg.text && "speechSynthesis" in window) {
             clearFallbackTimer();
-            stopPlayback();
+            // Do NOT call window.speechSynthesis.cancel() twice; speakBrowserChunked handles it with a 50ms delay
+            if (currentAudioRef.current) {
+              currentAudioRef.current.onended = null;
+              currentAudioRef.current.onerror = null;
+              currentAudioRef.current.pause();
+              currentAudioRef.current.src = "";
+              currentAudioRef.current = null;
+            }
+            if (currentObjectUrlRef.current) {
+              URL.revokeObjectURL(currentObjectUrlRef.current);
+              currentObjectUrlRef.current = null;
+            }
             speechCancelledRef.current = false;
             setState("speaking");
             flushPendingEvents();
