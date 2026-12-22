@@ -87,6 +87,30 @@ export const api = {
   listOrders: () => jsonFetch<Order[]>("/api/orders"),
   cancelOrder: (orderId: string) =>
     jsonFetch<{ order_id: string; status: string }>(`/api/orders/${orderId}/cancel`, { method: "POST" }),
+  speak: async (text: string, signal?: AbortSignal): Promise<{ blob: Blob | null; engine: string | null }> => {
+    const res = await fetch("/api/voice/speak", {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+      signal,
+    });
+    if (res.status === 204) {
+      return { blob: null, engine: "browser" };
+    }
+    if (!res.ok) {
+      let msg = `Speech request failed (${res.status})`;
+      try {
+        const data = await res.json();
+        if (typeof data.detail === "string") msg = data.detail;
+      } catch {
+        // ignore
+      }
+      throw new ApiError(msg, res.status);
+    }
+    const blob = await res.blob();
+    return { blob, engine: res.headers.get("X-TTS-Engine") };
+  },
 };
 
 export interface StreamCallbacks {

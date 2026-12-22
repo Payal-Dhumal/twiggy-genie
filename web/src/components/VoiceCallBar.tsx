@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Mic, MicOff, PhoneOff, Radio, Square } from "lucide-react";
+import { speakBrowserChunked } from "../utils/speech";
 
 export type VoiceCallState = "connecting" | "listening" | "thinking" | "speaking" | "error";
 
 interface VoiceCallBarProps {
   conversationId: string | null;
+  stopSignal?: number;
   onUserTranscript: (text: string) => void;
   onGenieEvent: (event: string, data: any) => void;
+  onVoiceAudioBlob?: (blob: Blob) => void;
   onTurnLockChange: (locked: boolean) => void;
   onStateChange?: (state: VoiceCallState) => void;
   onEnd: () => void;
@@ -54,8 +57,10 @@ function formatDuration(sec: number): string {
 
 export function VoiceCallBar({
   conversationId,
+  stopSignal = 0,
   onUserTranscript,
   onGenieEvent,
+  onVoiceAudioBlob,
   onTurnLockChange,
   onStateChange,
   onEnd,
@@ -74,6 +79,10 @@ export function VoiceCallBar({
   const streamRef = useRef<MediaStream | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const currentAudioRef = useRef<HTMLAudioElement | null>(null);
+  const currentObjectUrlRef = useRef<string | null>(null);
+  const cancelBrowserSpeechRef = useRef<(() => void) | null>(null);
+  const speechCancelledRef = useRef(false);
+  const fallbackFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const micLockedRef = useRef(false);
   const userMutedRef = useRef(false);
   const inSpeechRef = useRef(false);
@@ -81,6 +90,13 @@ export function VoiceCallBar({
   const speechStartedAtRef = useRef(0);
   const closedRef = useRef(false);
   const pendingEventsRef = useRef<Array<{ event: string; data: any }>>([]);
+
+  const clearFallbackTimer = useCallback(() => {
+    if (fallbackFlushTimerRef.current) {
+      clearTimeout(fallbackFlushTimerRef.current);
+      fallbackFlushTimerRef.current = null;
+    }
+  }, []);
 
   const setTurnLock = useCallback(
     (locked: boolean) => {
@@ -94,23 +110,36 @@ export function VoiceCallBar({
   );
 
   const flushPendingEvents = useCallback(() => {
+    clearFallbackTimer();
     const events = pendingEventsRef.current;
     pendingEventsRef.current = [];
     for (const ev of events) {
       onGenieEvent(ev.event, ev.data);
     }
-  }, [onGenieEvent]);
+  }, [clearFallbackTimer, onGenieEvent]);
 
   const stopPlayback = useCallback(() => {
+    clearFallbackTimer();
+    speechCancelledRef.current = true;
+    if (cancelBrowserSpeechRef.current) {
+      cancelBrowserSpeechRef.current();
+      cancelBrowserSpeechRef.current = null;
+    }
     if (currentAudioRef.current) {
+      currentAudioRef.current.onended = null;
+      currentAudioRef.current.onerror = null;
       currentAudioRef.current.pause();
       currentAudioRef.current.src = "";
       currentAudioRef.current = null;
     }
+    if (currentObjectUrlRef.current) {
+      URL.revokeObjectURL(currentObjectUrlRef.current);
+      currentObjectUrlRef.current = null;
+    }
     if ("speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }
-  }, []);
+  }, [clearFallbackTimer]);
 
   const finishPlaybackAndReactivate = useCallback(() => {
     flushPendingEvents();
@@ -122,9 +151,17 @@ export function VoiceCallBar({
     }
   }, [flushPendingEvents, setTurnLock, stopPlayback]);
 
+  // Allow ChatView to stop active voice narration when the user clicks a chat Sound button
+  useEffect(() => {
+    if (stopSignal > 0 && (currentAudioRef.current || cancelBrowserSpeechRef.current)) {
+      finishPlaybackAndReactivate();
+    }
+  }, [finishPlaybackAndReactivate, stopSignal]);
+
   const cleanup = useCallback(() => {
     if (closedRef.current) return;
     closedRef.current = true;
+    clearFallbackTimer();
     stopPlayback();
     setTurnLock(false);
     if (processorRef.current) {
@@ -146,7 +183,7 @@ export function VoiceCallBar({
       wsRef.current.close();
       wsRef.current = null;
     }
-  }, [setTurnLock, stopPlayback]);
+  }, [clearFallbackTimer, setTurnLock, stopPlayback]);
 
   const toggleMute = useCallback(() => {
     setMuted((prev) => {
@@ -179,23 +216,23 @@ export function VoiceCallBar({
 
     ws.onmessage = async (evt) => {
       if (evt.data instanceof ArrayBuffer) {
-        // Reveal buffered text/cards and start audio playback at the exact same moment
+        clearFallbackTimer();
         stopPlayback();
         const blob = new Blob([evt.data], { type: "audio/wav" });
+        // Share WAV blob with ChatView so replaying the reply uses client cache
+        onVoiceAudioBlob?.(blob);
         const url = URL.createObjectURL(blob);
+        currentObjectUrlRef.current = url;
         const audio = new Audio(url);
         currentAudioRef.current = audio;
 
         audio.onended = () => {
-          URL.revokeObjectURL(url);
-          if (currentAudioRef.current === audio) {
-            currentAudioRef.current = null;
-          }
+          if (currentAudioRef.current !== audio) return;
           finishPlaybackAndReactivate();
         };
         audio.onerror = () => {
-          URL.revokeObjectURL(url);
-          currentAudioRef.current = null;
+          if (currentAudioRef.current !== audio) return;
+          onError("Audio playback failed for Genie's reply.");
           finishPlaybackAndReactivate();
         };
 
@@ -204,6 +241,7 @@ export function VoiceCallBar({
         try {
           await audio.play();
         } catch {
+          onError("Browser blocked audio autoplay. Click the speaker icon on the message to play.");
           finishPlaybackAndReactivate();
         }
         return;
@@ -229,8 +267,7 @@ export function VoiceCallBar({
             setTurnLock(true);
             setState("speaking");
           } else if (msg.state === "listening") {
-            // Only unlock when no audio is actively playing
-            if (!currentAudioRef.current) {
+            if (!currentAudioRef.current && !cancelBrowserSpeechRef.current) {
               setTurnLock(false);
               setState("listening");
             }
@@ -242,29 +279,39 @@ export function VoiceCallBar({
           }
           break;
         case "genie_event":
-          // Buffer events so text & food cards appear simultaneously with TTS audio
-          pendingEventsRef.current.push({ event: msg.event, data: msg.data });
+          // State-mutation events (cart/preview/order_status/tool_*) apply immediately;
+          // token & done buffer briefly until TTS audio begins.
+          if (msg.event === "token" || msg.event === "done") {
+            pendingEventsRef.current.push({ event: msg.event, data: msg.data });
+          } else {
+            onGenieEvent(msg.event, msg.data);
+          }
           break;
         case "tts_start":
           if (msg.engine === "browser" && msg.text && "speechSynthesis" in window) {
+            clearFallbackTimer();
             stopPlayback();
-            const utter = new SpeechSynthesisUtterance(String(msg.text).replace(/[*#`]/g, ""));
-            utter.rate = 1.05;
-            utter.onend = () => finishPlaybackAndReactivate();
-            utter.onerror = () => finishPlaybackAndReactivate();
+            speechCancelledRef.current = false;
             setState("speaking");
             flushPendingEvents();
-            window.speechSynthesis.speak(utter);
+            cancelBrowserSpeechRef.current = speakBrowserChunked(String(msg.text), {
+              rate: 1.05,
+              cancelledRef: speechCancelledRef,
+              onDone: () => {
+                cancelBrowserSpeechRef.current = null;
+                finishPlaybackAndReactivate();
+              },
+            });
           } else if (msg.engine === "browser") {
             flushPendingEvents();
             finishPlaybackAndReactivate();
           }
           break;
         case "tts_end":
-          // If no binary audio arrived (edge case), flush any remaining events safely
-          if (!currentAudioRef.current && !("speechSynthesis" in window && window.speechSynthesis.speaking)) {
-            setTimeout(() => {
-              if (!currentAudioRef.current && pendingEventsRef.current.length > 0) {
+          if (!currentAudioRef.current && !cancelBrowserSpeechRef.current) {
+            clearFallbackTimer();
+            fallbackFlushTimerRef.current = setTimeout(() => {
+              if (!closedRef.current && !currentAudioRef.current && pendingEventsRef.current.length > 0) {
                 flushPendingEvents();
               }
             }, 300);
@@ -291,8 +338,6 @@ export function VoiceCallBar({
       }
     };
 
-    // Start microphone capture; mic is automatically locked as soon as an utterance is sent
-    // and automatically reactivated once TTS narration finishes.
     (async () => {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
@@ -308,6 +353,9 @@ export function VoiceCallBar({
         }
         streamRef.current = stream;
         const audioCtx = new AudioContext();
+        if (audioCtx.state === "suspended") {
+          audioCtx.resume().catch(() => {});
+        }
         audioCtxRef.current = audioCtx;
         const source = audioCtx.createMediaStreamSource(stream);
         const processor = audioCtx.createScriptProcessor(4096, 1, 1);
@@ -341,7 +389,6 @@ export function VoiceCallBar({
               const duration = now - speechStartedAtRef.current;
               inSpeechRef.current = false;
               if (duration > MIN_SPEECH_MS) {
-                // Immediately disable mic & lock turn until LLM replies and TTS completes
                 setTurnLock(true);
                 setState("thinking");
                 wsRef.current.send(JSON.stringify({ type: "utterance_end" }));
@@ -367,13 +414,16 @@ export function VoiceCallBar({
     };
   }, [
     cleanup,
+    clearFallbackTimer,
     conversationId,
     finishPlaybackAndReactivate,
     flushPendingEvents,
     handleEnd,
     onEnd,
     onError,
+    onGenieEvent,
     onUserTranscript,
+    onVoiceAudioBlob,
     setTurnLock,
     stopPlayback,
   ]);

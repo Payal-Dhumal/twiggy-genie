@@ -1,0 +1,130 @@
+/**
+ * Frontend speech text normalizer & chunked browser speechSynthesis helper.
+ * Mirrors backend/app/voice/tts.py:clean_text_for_speech so fallback audio sounds natural
+ * and avoids Chrome's silent hang on long (>200 char) utterances.
+ */
+export function cleanTextForSpeech(text: string): string {
+  if (!text) return "";
+  return text
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/\*([^*\n]+)\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/^\s*#{1,6}\s+/gm, "")
+    .replace(/^\s*(?:\d+\.|[-*•])\s+/gm, "")
+    .replace(/\(\s*(?:dish|restaurant|id)?\s*[RD]\d{3,4}\s*\)/gi, "")
+    .replace(/\b[RD]\d{3,4}\b/g, "")
+    .replace(/₹\s*(\d)/g, "rupees $1")
+    .replace(/₹/g, " rupees ")
+    .replace(/_/g, " ")
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F]/gu, " ")
+    .replace(/[*_`#]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function splitSpeechChunks(text: string, maxChars = 175): string[] {
+  const cleaned = cleanTextForSpeech(text);
+  if (!cleaned) return [];
+  if (cleaned.length <= maxChars) return [cleaned];
+
+  const sentences = cleaned.split(/(?<=[.!?])\s+/);
+  const chunks: string[] = [];
+  let current = "";
+  for (const s of sentences) {
+    const trimmed = s.trim();
+    if (!trimmed) continue;
+    const candidate = current ? `${current} ${trimmed}` : trimmed;
+    if (candidate.length <= maxChars) {
+      current = candidate;
+    } else {
+      if (current) chunks.push(current);
+      if (trimmed.length <= maxChars) {
+        current = trimmed;
+      } else {
+        const words = trimmed.split(" ");
+        current = "";
+        for (const w of words) {
+          const wc = current ? `${current} ${w}` : w;
+          if (wc.length <= maxChars) {
+            current = wc;
+          } else {
+            if (current) chunks.push(current);
+            current = w;
+          }
+        }
+      }
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+
+export function speakBrowserChunked(
+  text: string,
+  {
+    rate = 1.05,
+    onDone,
+    cancelledRef,
+  }: {
+    rate?: number;
+    onDone: () => void;
+    cancelledRef?: { current: boolean };
+  }
+): () => void {
+  if (!("speechSynthesis" in window)) {
+    onDone();
+    return () => {};
+  }
+  const chunks = splitSpeechChunks(text);
+  if (!chunks.length) {
+    onDone();
+    return () => {};
+  }
+
+  let finished = false;
+  let watchdog: ReturnType<typeof setTimeout> | null = null;
+  let idx = 0;
+
+  const done = () => {
+    if (finished) return;
+    finished = true;
+    if (watchdog) clearTimeout(watchdog);
+    onDone();
+  };
+
+  const armWatchdog = (chunkText: string) => {
+    if (watchdog) clearTimeout(watchdog);
+    // Safety watchdog so Chrome's speechSynthesis bug can never freeze turn_locked forever
+    const ms = Math.max(8000, chunkText.length * 110 + 4000);
+    watchdog = setTimeout(done, ms);
+  };
+
+  const speakNext = () => {
+    if (finished || cancelledRef?.current) {
+      done();
+      return;
+    }
+    if (idx >= chunks.length) {
+      done();
+      return;
+    }
+    const chunk = chunks[idx++];
+    const utter = new SpeechSynthesisUtterance(chunk);
+    utter.rate = rate;
+    utter.onend = speakNext;
+    utter.onerror = done;
+    armWatchdog(chunk);
+    window.speechSynthesis.speak(utter);
+  };
+
+  window.speechSynthesis.cancel();
+  speakNext();
+
+  return () => {
+    if (watchdog) clearTimeout(watchdog);
+    finished = true;
+    window.speechSynthesis.cancel();
+  };
+}

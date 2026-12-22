@@ -24,6 +24,7 @@ import { OrderTracker } from "./OrderTracker";
 import { SafeMarkdown } from "./SafeMarkdown";
 import { VoiceCallBar, type VoiceCallState } from "./VoiceCallBar";
 import { CookingIndicator } from "./CookingIndicator";
+import { speakBrowserChunked } from "../utils/speech";
 
 interface DishOption {
   id: string;
@@ -322,8 +323,13 @@ export function ChatView({ profile }: { profile: Profile }) {
   const [voiceState, setVoiceState] = useState<VoiceCallState>("connecting");
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [loadingAudioMsgId, setLoadingAudioMsgId] = useState<string | null>(null);
+  const [voiceStopSignal, setVoiceStopSignal] = useState(0);
   const audioCacheRef = useRef<Map<string, string>>(new Map());
   const dictateAudioRef = useRef<HTMLAudioElement | null>(null);
+  const dictateAbortRef = useRef<AbortController | null>(null);
+  const dictateReqIdRef = useRef(0);
+  const cancelDictateBrowserRef = useRef<(() => void) | null>(null);
+  const dictateBrowserCancelledRef = useRef(false);
   const voiceAsstIdRef = useRef<string | null>(null);
   const voiceTraceRef = useRef<ToolTraceItem[]>([]);
   const voiceTextRef = useRef<string>("");
@@ -667,7 +673,19 @@ export function ChatView({ profile }: { profile: Profile }) {
   }, []);
 
   const stopDictation = useCallback(() => {
+    dictateReqIdRef.current += 1;
+    dictateBrowserCancelledRef.current = true;
+    if (dictateAbortRef.current) {
+      dictateAbortRef.current.abort();
+      dictateAbortRef.current = null;
+    }
+    if (cancelDictateBrowserRef.current) {
+      cancelDictateBrowserRef.current();
+      cancelDictateBrowserRef.current = null;
+    }
     if (dictateAudioRef.current) {
+      dictateAudioRef.current.onended = null;
+      dictateAudioRef.current.onerror = null;
       dictateAudioRef.current.pause();
       dictateAudioRef.current.currentTime = 0;
       dictateAudioRef.current = null;
@@ -679,6 +697,14 @@ export function ChatView({ profile }: { profile: Profile }) {
     setLoadingAudioMsgId(null);
   }, []);
 
+  const handleVoiceAudioBlob = useCallback((blob: Blob) => {
+    const asstId = voiceAsstIdRef.current;
+    if (!asstId) return;
+    const prev = audioCacheRef.current.get(asstId);
+    if (prev) URL.revokeObjectURL(prev);
+    audioCacheRef.current.set(asstId, URL.createObjectURL(blob));
+  }, []);
+
   const handleDictateMessage = useCallback(
     async (msgId: string, text: string) => {
       if (!text.trim()) return;
@@ -686,59 +712,93 @@ export function ChatView({ profile }: { profile: Profile }) {
         stopDictation();
         return;
       }
+      // Stop any active voice-call playback & prior dictation so only one audio source plays
+      setVoiceStopSignal((n) => n + 1);
       stopDictation();
 
-      // Use cached audio URL if already synthesized (zero extra Gemini TTS call)
-      const cachedUrl = audioCacheRef.current.get(msgId);
-      if (cachedUrl) {
-        const audio = new Audio(cachedUrl);
+      const reqId = ++dictateReqIdRef.current;
+      const playBlobUrl = async (url: string) => {
+        if (dictateReqIdRef.current !== reqId) return;
+        const audio = new Audio(url);
         dictateAudioRef.current = audio;
+        setLoadingAudioMsgId(null);
         setSpeakingMsgId(msgId);
-        audio.onended = () => setSpeakingMsgId(null);
-        audio.onerror = () => setSpeakingMsgId(null);
+        audio.onended = () => {
+          if (dictateAudioRef.current === audio) {
+            dictateAudioRef.current = null;
+            setSpeakingMsgId(null);
+          }
+        };
+        audio.onerror = () => {
+          if (dictateAudioRef.current === audio) {
+            dictateAudioRef.current = null;
+            setSpeakingMsgId(null);
+            setError("Could not play generated audio.");
+          }
+        };
         try {
           await audio.play();
         } catch {
-          setSpeakingMsgId(null);
+          if (dictateAudioRef.current === audio) {
+            dictateAudioRef.current = null;
+            setSpeakingMsgId(null);
+            setError("Browser blocked audio playback. Click the speaker button again.");
+          }
         }
+      };
+
+      // Instant replay from local cache (zero network call)
+      const cachedUrl = audioCacheRef.current.get(msgId);
+      if (cachedUrl) {
+        await playBlobUrl(cachedUrl);
         return;
       }
 
+      const controller = new AbortController();
+      dictateAbortRef.current = controller;
       setLoadingAudioMsgId(msgId);
+
+      let result: { blob: Blob | null; engine: string | null };
       try {
-        const res = await fetch("/api/voice/speak", {
-          method: "POST",
-          credentials: "include",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text }),
-        });
-        if (res.status === 200) {
-          const blob = await res.blob();
-          const url = URL.createObjectURL(blob);
-          audioCacheRef.current.set(msgId, url);
-          const audio = new Audio(url);
-          dictateAudioRef.current = audio;
-          setLoadingAudioMsgId(null);
-          setSpeakingMsgId(msgId);
-          audio.onended = () => setSpeakingMsgId(null);
-          audio.onerror = () => setSpeakingMsgId(null);
-          await audio.play();
+        result = await api.speak(text, controller.signal);
+      } catch (err) {
+        if (controller.signal.aborted || dictateReqIdRef.current !== reqId) return;
+        setLoadingAudioMsgId(null);
+        if (err instanceof ApiError && err.status === 401) {
+          setError("Please log in again to use voice playback.");
           return;
         }
-      } catch {
-        // Fall through to browser speechSynthesis
+        setError(err instanceof Error ? err.message : "Could not synthesize audio.");
+        return;
+      } finally {
+        if (dictateAbortRef.current === controller) {
+          dictateAbortRef.current = null;
+        }
       }
 
-      // Fallback: browser speechSynthesis
-      setLoadingAudioMsgId(null);
-      if ("speechSynthesis" in window) {
-        const utter = new SpeechSynthesisUtterance(text.replace(/[*#`]/g, ""));
-        utter.rate = 1.05;
-        setSpeakingMsgId(msgId);
-        utter.onend = () => setSpeakingMsgId(null);
-        utter.onerror = () => setSpeakingMsgId(null);
-        window.speechSynthesis.speak(utter);
+      if (dictateReqIdRef.current !== reqId) return;
+
+      if (result.blob) {
+        const url = URL.createObjectURL(result.blob);
+        audioCacheRef.current.set(msgId, url);
+        await playBlobUrl(url);
+        return;
       }
+
+      // Clean chunked browser speechSynthesis fallback (204 No Content)
+      setLoadingAudioMsgId(null);
+      dictateBrowserCancelledRef.current = false;
+      setSpeakingMsgId(msgId);
+      cancelDictateBrowserRef.current = speakBrowserChunked(text, {
+        rate: 1.05,
+        cancelledRef: dictateBrowserCancelledRef,
+        onDone: () => {
+          cancelDictateBrowserRef.current = null;
+          if (dictateReqIdRef.current === reqId) {
+            setSpeakingMsgId(null);
+          }
+        },
+      });
     },
     [loadingAudioMsgId, speakingMsgId, stopDictation]
   );
@@ -761,6 +821,9 @@ export function ChatView({ profile }: { profile: Profile }) {
   const handleVoiceStateChange = useCallback((next: VoiceCallState) => setVoiceState(next), []);
 
   const newChat = () => {
+    stopDictation();
+    audioCacheRef.current.forEach((url) => URL.revokeObjectURL(url));
+    audioCacheRef.current.clear();
     setInCall(false);
     setVoiceTurnLocked(false);
     setVoiceState("connecting");
@@ -876,6 +939,8 @@ export function ChatView({ profile }: { profile: Profile }) {
                             : "bg-white border-slate-200 text-slate-500 hover:text-twiggy-600 hover:border-orange-300"
                         }`}
                         title={speakingMsgId === m.id ? "Stop audio" : "Listen"}
+                        aria-label={speakingMsgId === m.id ? "Stop audio playback" : "Listen to reply"}
+                        aria-pressed={speakingMsgId === m.id}
                       >
                         {loadingAudioMsgId === m.id ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1030,8 +1095,10 @@ export function ChatView({ profile }: { profile: Profile }) {
         {inCall && (
           <VoiceCallBar
             conversationId={conversationId}
+            stopSignal={voiceStopSignal}
             onUserTranscript={handleVoiceTranscript}
             onGenieEvent={handleVoiceGenieEvent}
+            onVoiceAudioBlob={handleVoiceAudioBlob}
             onTurnLockChange={handleVoiceTurnLock}
             onStateChange={handleVoiceStateChange}
             onEnd={handleVoiceEnd}
@@ -1090,6 +1157,7 @@ export function ChatView({ profile }: { profile: Profile }) {
             disabled={busy && !inCall}
             onClick={() => {
               setError(null);
+              stopDictation();
               setInCall((prev) => !prev);
             }}
             className={`px-3.5 py-2.5 rounded-xl text-sm font-medium flex items-center gap-1.5 border transition disabled:opacity-50 ${

@@ -7,8 +7,20 @@ from backend.app.voice import stt, tts
 
 
 def test_clean_text_for_speech():
-    out = tts.clean_text_for_speech("**Rasmalai** is ₹126 `D0001`")
-    assert out == "Rasmalai is rupees 126 D0001"
+    out = tts.clean_text_for_speech("1. **Rasmalai** (dish D0011) is ₹126 `tree_nut` ★ [menu](http://example.com)")
+    assert "D0011" not in out
+    assert "★" not in out
+    assert "http://" not in out
+    assert "rupees 126" in out
+    assert "tree nut" in out
+    assert "menu" in out
+
+
+def test_split_into_chunks_preserves_sentences():
+    text = "First sentence here. Second sentence is here. Third sentence wraps it up."
+    chunks = tts._split_into_chunks(text, max_chars=45)
+    assert len(chunks) >= 2
+    assert " ".join(chunks) == text
 
 
 def test_short_pcm_returns_empty():

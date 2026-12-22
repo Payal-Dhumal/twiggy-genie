@@ -70,10 +70,18 @@ class SpeakRequest(BaseModel):
 @router.post("/speak")
 async def speak_text(payload: SpeakRequest, _user=Depends(get_current_user)):
     """Synthesize (or serve from cache) WAV audio for a chat message reply."""
-    spoken_wav, _engine = await asyncio.to_thread(tts.synthesize_with_fallback, payload.text)
+    spoken_wav, engine, cache_hit = await tts.synthesize_with_fallback_async(payload.text)
     if spoken_wav:
-        return Response(content=spoken_wav, media_type="audio/wav")
-    return Response(status_code=204)
+        return Response(
+            content=spoken_wav,
+            media_type="audio/wav",
+            headers={
+                "X-TTS-Engine": engine,
+                "X-TTS-Cache": "HIT" if cache_hit else "MISS",
+                "Cache-Control": "private, max-age=3600",
+            },
+        )
+    return Response(status_code=204, headers={"X-TTS-Engine": "browser"})
 
 
 @router.get("/status")
@@ -171,8 +179,12 @@ async def voice_ws(websocket: WebSocket):
                         conversation_id = ev_data["conversation_id"]
                     if ev_name == "token":
                         assistant_parts.append(ev_data.get("text", ""))
-                    # Buffer all events so text and cards appear simultaneously with TTS audio
-                    buffered_events.append((ev_name, ev_data))
+                        buffered_events.append((ev_name, ev_data))
+                    elif ev_name in ("cart", "preview", "order_status", "tool_start", "tool_result"):
+                        # Emit state-mutation & tool events immediately so cart/orders never wait on TTS
+                        await send_json({"type": "genie_event", "event": ev_name, "data": ev_data})
+                    else:
+                        buffered_events.append((ev_name, ev_data))
 
             reply_text = "".join(assistant_parts).strip()
             if not reply_text:
@@ -181,11 +193,16 @@ async def voice_ws(websocket: WebSocket):
                 await unlock_and_listen()
                 return
 
-            # Keep status in `thinking` (cooking animation) while preparing TTS audio
-            spoken_wav, active_tts = await asyncio.to_thread(tts.synthesize_with_fallback, reply_text)
-            logger.info("Voice TTS ready: engine=%s bytes=%d", active_tts, len(spoken_wav) if spoken_wav else 0)
+            # Keep status in `thinking` (shimmer animation) while preparing TTS audio
+            spoken_wav, active_tts, cache_hit = await tts.synthesize_with_fallback_async(reply_text)
+            logger.info(
+                "Voice TTS ready: engine=%s cache=%s bytes=%d",
+                active_tts,
+                "HIT" if cache_hit else "MISS",
+                len(spoken_wav) if spoken_wav else 0,
+            )
 
-            # Emit buffered genie events FIRST so client has text & cards ready before tts_start triggers flush+playback
+            # Emit buffered token/done events FIRST so client has text ready before tts_start triggers flush+playback
             for ev_name, ev_data in buffered_events:
                 await send_json({"type": "genie_event", "event": ev_name, "data": ev_data})
 
