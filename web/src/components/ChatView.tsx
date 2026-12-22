@@ -305,6 +305,7 @@ export function ChatView({ profile }: { profile: Profile }) {
   const [orders, setOrders] = useState<Order[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [pendingReplaceCard, setPendingReplaceCard] = useState<FlatFoodCard | null>(null);
   const [addedDishIds, setAddedDishIds] = useState<Record<string, boolean>>({});
   const [cartBusy, setCartBusy] = useState(false);
   const [highValueAckStep, setHighValueAckStep] = useState(false);
@@ -426,13 +427,15 @@ export function ChatView({ profile }: { profile: Profile }) {
     sendTurn({ message: trimmed });
   };
 
-  const handleAddDishCard = async (card: FlatFoodCard) => {
+  const handleAddDishCard = async (card: FlatFoodCard, replaceCart = false) => {
     setError(null);
+    setNotice(null);
     setCartBusy(true);
     try {
-      const updated = await api.addCartItem(card.dish.id, 1);
+      const updated = await api.addCartItem(card.dish.id, 1, replaceCart);
       setCart(updated);
       setPreview(null);
+      setPendingReplaceCard(null);
       setAddedDishIds((prev) => ({ ...prev, [card.dish.id]: true }));
       setTimeout(() => {
         setAddedDishIds((prev) => {
@@ -442,7 +445,11 @@ export function ChatView({ profile }: { profile: Profile }) {
         });
       }, 1500);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not add item to cart");
+      if (err instanceof ApiError && err.code === "DIFFERENT_RESTAURANT") {
+        setPendingReplaceCard(card);
+      } else {
+        setError(err instanceof Error ? err.message : "Could not add item to cart");
+      }
     } finally {
       setCartBusy(false);
     }
@@ -786,11 +793,45 @@ export function ChatView({ profile }: { profile: Profile }) {
             <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs">{notice}</div>
           )}
 
-          {error && (
-            <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs">{error}</div>
-          )}
           <div ref={endRef} />
         </div>
+
+        {pendingReplaceCard && (
+          <div className="mx-3 mb-2 p-3 rounded-xl bg-amber-50 border border-amber-300 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="text-amber-900">
+              Your cart has items from <span className="font-semibold">{cart?.restaurant_name || "another restaurant"}</span>. Replace cart with{" "}
+              <span className="font-semibold">{pendingReplaceCard.dish.name}</span> from{" "}
+              <span className="font-semibold">{pendingReplaceCard.restaurantName}</span>?
+            </div>
+            <div className="flex gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={cartBusy}
+                onClick={() => handleAddDishCard(pendingReplaceCard, true)}
+                className="px-3 py-1.5 rounded-lg bg-twiggy-500 hover:bg-twiggy-600 text-white font-semibold disabled:opacity-50"
+              >
+                Replace cart
+              </button>
+              <button
+                type="button"
+                disabled={cartBusy}
+                onClick={() => setPendingReplaceCard(null)}
+                className="px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 font-medium hover:bg-amber-100"
+              >
+                Keep cart
+              </button>
+            </div>
+          </div>
+        )}
+
+        {error && (
+          <div className="mx-3 mb-2 p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs flex items-center justify-between gap-2">
+            <span>{error}</span>
+            <button type="button" onClick={() => setError(null)} className="text-red-500 hover:text-red-800 font-semibold">
+              ×
+            </button>
+          </div>
+        )}
 
         <form onSubmit={handleSubmit} className="p-3 border-t border-slate-200 flex gap-2">
           <input
