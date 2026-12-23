@@ -173,3 +173,50 @@ def is_clear_no(text: str) -> bool:
     if not norm:
         return False
     return norm in _NEGATIVE_EXACT
+
+
+_PLACE_ORDER_RE = re.compile(
+    r"\b(place (?:my |the |this )?order|checkout|check out|complete (?:my |the )?order|proceed to (?:checkout|pay|payment)|order (?:now|it now)|finalize (?:my |the )?order|pay (?:now|and order))\b",
+    re.I,
+)
+
+_UPI_METHOD_RE = re.compile(r"\b(upi|gpay|google pay|phonepe|paytm|bhim)\b", re.I)
+_CARD_METHOD_RE = re.compile(r"\b(card|debit|credit|visa|mastercard|rupay)\b", re.I)
+_COD_METHOD_RE = re.compile(r"\b(cod|cash|cash on delivery|pay on delivery)\b", re.I)
+_UPI_ID_RE = re.compile(r"\b([a-zA-Z0-9._-]{2,})@([a-zA-Z]{2,})\b")
+_LAST4_RE = re.compile(r"\b(\d{4})\b")
+
+
+def is_place_order_intent(text: str) -> bool:
+    return bool(_PLACE_ORDER_RE.search(text.strip()))
+
+
+def detect_payment_method(text: str) -> str | None:
+    if _COD_METHOD_RE.search(text):
+        return "cod"
+    if _UPI_METHOD_RE.search(text):
+        return "upi"
+    if _CARD_METHOD_RE.search(text):
+        return "card"
+    return None
+
+
+def mask_upi_id(text: str) -> str | None:
+    """Extract and mask a demo UPI ID (e.g. arjun@upi -> a***@upi)."""
+    m = _UPI_ID_RE.search(text)
+    if not m:
+        return None
+    user, bank = m.group(1), m.group(2)
+    masked_user = f"{user[0]}***" if len(user) > 1 else "*"
+    return f"{masked_user}@{bank}"
+
+
+def extract_card_last4(text: str) -> str | None:
+    """Extract only the last 4 digits — never store full card numbers or CVV."""
+    # If user pasted a long number, grab only the trailing 4 digits
+    digits = re.findall(r"\d", text)
+    if len(digits) >= 4:
+        return "".join(digits[-4:])
+    m = _LAST4_RE.search(text)
+    return m.group(1) if m else None
+

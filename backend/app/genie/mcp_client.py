@@ -27,6 +27,10 @@ def _parse_mcp_response(resp: httpx.Response) -> dict[str, Any]:
     return resp.json()
 
 
+# Process-wide cache for static MCP tool schemas (saves 1 HTTP round-trip per turn)
+_cached_tools_schema: list[dict[str, Any]] | None = None
+
+
 class MCPToolClient:
     """Thin Streamable HTTP MCP client authenticated with a per-user bearer token."""
 
@@ -43,6 +47,12 @@ class MCPToolClient:
         self.transport = transport
         self.timeout = timeout
         self._req_id = 0
+        self._client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(transport=self.transport, timeout=self.timeout)
+        return self._client
 
     def _next_id(self) -> int:
         self._req_id += 1
@@ -62,16 +72,16 @@ class MCPToolClient:
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
         }
-        async with httpx.AsyncClient(transport=self.transport, timeout=self.timeout) as client:
-            resp = await client.post(self.mcp_url, headers=headers, json=body)
-            if resp.status_code == 401:
-                raise MCPClientError("UNAUTHORIZED", "MCP authentication failed (401).")
-            resp.raise_for_status()
-            data = _parse_mcp_response(resp)
-            if "error" in data:
-                err = data["error"]
-                raise MCPClientError(str(err.get("code", "RPC_ERROR")), str(err.get("message", "MCP RPC error")))
-            return data.get("result", {})
+        client = self._get_client()
+        resp = await client.post(self.mcp_url, headers=headers, json=body)
+        if resp.status_code == 401:
+            raise MCPClientError("UNAUTHORIZED", "MCP authentication failed (401).")
+        resp.raise_for_status()
+        data = _parse_mcp_response(resp)
+        if "error" in data:
+            err = data["error"]
+            raise MCPClientError(str(err.get("code", "RPC_ERROR")), str(err.get("message", "MCP RPC error")))
+        return data.get("result", {})
 
     async def initialize(self) -> dict[str, Any]:
         return await self._rpc(
@@ -84,8 +94,14 @@ class MCPToolClient:
         )
 
     async def list_tools(self) -> list[dict[str, Any]]:
+        global _cached_tools_schema
+        if _cached_tools_schema is not None:
+            return _cached_tools_schema
         result = await self._rpc("tools/list", {})
-        return list(result.get("tools", []))
+        tools = list(result.get("tools", []))
+        if tools:
+            _cached_tools_schema = tools
+        return tools
 
     async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         result = await self._rpc("tools/call", {"name": name, "arguments": arguments or {}})

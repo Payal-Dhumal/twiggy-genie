@@ -6,6 +6,7 @@ All commerce operations go strictly through /mcp via MCPToolClient.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from collections.abc import AsyncIterator
@@ -15,9 +16,13 @@ from sqlalchemy.orm import Session
 
 from backend.app.clock import now_utc
 from backend.app.genie.constraints import (
+    detect_payment_method,
+    extract_card_last4,
     extract_constraints,
     is_clear_no,
     is_clear_yes,
+    is_place_order_intent,
+    mask_upi_id,
     merge_allergens,
     strictest_diet,
 )
@@ -182,23 +187,22 @@ async def run_genie_turn(
     session_allergens = merge_allergens(profile_allergens or [], conv.extra_excluded_allergens_json)
     session_diet = strictest_diet(profile_diet, conv.diet_override) or "nonveg"
 
-    # Handle explicit cancel preview
-    if cancel_preview or (conv.pending_confirmation_id and is_clear_no(message)):
+    def _clear_pending() -> None:
         conv.pending_confirmation_id = None
         conv.pending_total = None
         conv.pending_needs_high_value_ack = False
         conv.pending_high_value_confirmed_once = False
+        conv.payment_stage = None
+        conv.payment_method = None
+        conv.payment_summary = None
         db.commit()
-        reply = "Okay, I cancelled that order preview. Your cart is still saved if you'd like to make changes."
-        yield _sse("preview", {})
-        yield _sse("token", {"text": reply})
-        yield _finish_assistant(reply)
-        return
 
-    # 2. If a preview is pending and the WHOLE message is a clear yes (or Confirm button clicked)
-    if conv.pending_confirmation_id and (confirm_button or is_clear_yes(message)):
+    async def _place_pending_order(payment_note: str | None = None) -> AsyncIterator[str]:
+        nonlocal tool_call_count
         conf_id = conv.pending_confirmation_id
         pending_total = conv.pending_total or 0
+        if not conf_id:
+            return
 
         # High-value orders (> 2000) require a SECOND explicit acknowledgement in Genie
         if conv.pending_needs_high_value_ack and not conv.pending_high_value_confirmed_once:
@@ -222,33 +226,29 @@ async def run_genie_turn(
         yield _sse("tool_result", {"name": "place_order", "ok": res["ok"], "result": res.get("data") or res.get("error")})
         tool_trace.append({"name": "place_order", "arguments": place_args, "ok": res["ok"], "result": res.get("data") or res.get("error")})
 
-        # Clear pending preview regardless of outcome
-        conv.pending_confirmation_id = None
-        conv.pending_total = None
-        conv.pending_needs_high_value_ack = False
-        conv.pending_high_value_confirmed_once = False
-        db.commit()
+        pay_label = payment_note or conv.payment_summary
+        _clear_pending()
 
         if res["ok"]:
             order_data = res["data"]
+            pay_suffix = f" Payment: {pay_label}." if pay_label else ""
             reply = (
                 f"Order placed! #{order_data['order_id'][:8]} from {order_data['restaurant_name']} "
-                f"for ₹{order_data['total']}. Estimated delivery: {order_data['eta_minutes']} mins."
+                f"for ₹{order_data['total']}.{pay_suffix} Estimated delivery: {order_data['eta_minutes']} mins."
             )
             yield _sse("preview", {})
-            # Emit full tracked order (with timeline & items) so the UI tracker updates safely
-            track_res = await mcp_client.call_tool("track_order", {"order_id": order_data["order_id"]})
+            track_res, cart_res = await asyncio.gather(
+                mcp_client.call_tool("track_order", {"order_id": order_data["order_id"]}),
+                mcp_client.call_tool("view_cart", {}),
+            )
             if track_res["ok"]:
                 yield _sse("order_status", track_res["data"])
             else:
                 yield _sse("order_status", order_data)
-            # Refresh cart (now empty)
-            cart_res = await mcp_client.call_tool("view_cart", {})
             if cart_res["ok"]:
                 yield _sse("cart", cart_res["data"])
             yield _sse("token", {"text": reply})
             yield _finish_assistant(reply)
-            return
         else:
             err = res.get("error") or {}
             msg = err.get("message", "Could not place order.")
@@ -257,26 +257,133 @@ async def run_genie_turn(
             yield _sse("error", {"code": err.get("code", "ORDER_ERROR"), "message": msg})
             yield _sse("token", {"text": reply})
             yield _finish_assistant(reply)
+
+    # Handle explicit cancel preview
+    if cancel_preview or (conv.pending_confirmation_id and is_clear_no(message)):
+        _clear_pending()
+        reply = "Okay, I cancelled that order preview. Your cart is still saved if you'd like to make changes."
+        yield _sse("preview", {})
+        yield _sse("token", {"text": reply})
+        yield _finish_assistant(reply)
+        return
+
+    # 2a. Conversational payment details step (fast-path: 0 LLM calls)
+    if conv.pending_confirmation_id and conv.payment_stage == "awaiting_upi":
+        masked = mask_upi_id(message)
+        if not masked:
+            reply = "Please enter a valid demo UPI ID (for example: name@upi), or say cancel."
+            yield _sse("token", {"text": reply})
+            yield _finish_assistant(reply)
             return
+        conv.payment_summary = f"UPI ({masked})"
+        db.commit()
+        async for ev in _place_pending_order(conv.payment_summary):
+            yield ev
+        return
+
+    if conv.pending_confirmation_id and conv.payment_stage == "awaiting_card":
+        last4 = extract_card_last4(message)
+        if not last4:
+            reply = "Demo mode — please share your name and the last 4 digits of your card (never enter a real card number, CVV, or PIN)."
+            yield _sse("token", {"text": reply})
+            yield _finish_assistant(reply)
+            return
+        conv.payment_summary = f"Card •••• {last4}"
+        db.commit()
+        async for ev in _place_pending_order(conv.payment_summary):
+            yield ev
+        return
+
+    if conv.pending_confirmation_id and conv.payment_stage == "awaiting_method":
+        method = detect_payment_method(message)
+        if method == "cod":
+            conv.payment_method = "cod"
+            conv.payment_summary = "Cash on Delivery"
+            db.commit()
+            async for ev in _place_pending_order("Cash on Delivery"):
+                yield ev
+            return
+        if method == "upi":
+            conv.payment_method = "upi"
+            conv.payment_stage = "awaiting_upi"
+            db.commit()
+            reply = "Got it — UPI selected. Please share your UPI ID (demo format like name@upi) so I can place your order."
+            yield _sse("token", {"text": reply})
+            yield _finish_assistant(reply)
+            return
+        if method == "card":
+            conv.payment_method = "card"
+            conv.payment_stage = "awaiting_card"
+            db.commit()
+            reply = "Got it — Card selected. Demo mode: please share your cardholder name and the last 4 digits only (never enter a real card number, CVV, or PIN)."
+            yield _sse("token", {"text": reply})
+            yield _finish_assistant(reply)
+            return
+
+    # 2b. Direct "place my order" / "checkout" fast-path (0 LLM calls)
+    if not confirm_button and is_place_order_intent(message):
+        if conv.pending_confirmation_id:
+            conv.payment_stage = "awaiting_method"
+            db.commit()
+            reply = (
+                f"Your order for ₹{conv.pending_total} is ready to place. "
+                "How would you like to pay: **UPI**, **Card**, or **Cash on Delivery**?"
+            )
+            yield _sse("token", {"text": reply})
+            yield _finish_assistant(reply)
+            return
+        tool_call_count += 1
+        yield _sse("tool_start", {"name": "preview_order", "arguments": {}})
+        prev_res = await mcp_client.call_tool("preview_order", {})
+        payload = prev_res.get("data") if prev_res["ok"] else prev_res.get("error")
+        yield _sse("tool_result", {"name": "preview_order", "ok": prev_res["ok"], "result": payload})
+        tool_trace.append({"name": "preview_order", "arguments": {}, "ok": prev_res["ok"], "result": payload})
+        if prev_res["ok"]:
+            prev_data = prev_res["data"]
+            conv.pending_confirmation_id = prev_data["confirmation_id"]
+            conv.pending_total = int(prev_data["total"])
+            conv.pending_needs_high_value_ack = bool(prev_data.get("needs_high_value_ack", False))
+            conv.pending_high_value_confirmed_once = False
+            conv.payment_stage = "awaiting_method"
+            db.commit()
+            yield _sse("preview", prev_data)
+            reply = (
+                f"Ready to place your order from {prev_data['restaurant_name']} for ₹{prev_data['total']} "
+                f"(ETA {prev_data['eta_minutes']} min). "
+                "Which payment method would you like: **UPI**, **Card**, or **Cash on Delivery**?"
+            )
+            yield _sse("token", {"text": reply})
+            yield _finish_assistant(reply)
+            return
+        # Empty cart or guardrail error — let user know clearly
+        err = prev_res.get("error") or {}
+        reply = err.get("message") or "Your cart is empty. Tell me what you'd like to eat first!"
+        yield _sse("token", {"text": reply})
+        yield _finish_assistant(reply)
+        return
+
+    # 2c. If a preview is pending and the WHOLE message is a clear yes (or Confirm button clicked)
+    if conv.pending_confirmation_id and (confirm_button or is_clear_yes(message)):
+        async for ev in _place_pending_order():
+            yield ev
+        return
 
     # 3. Any other message drops the pending preview ("Yes, but make it two" is a change!)
     if conv.pending_confirmation_id:
-        conv.pending_confirmation_id = None
-        conv.pending_total = None
-        conv.pending_needs_high_value_ack = False
-        conv.pending_high_value_confirmed_once = False
-        db.commit()
+        _clear_pending()
         yield _sse("preview", {})
 
-    # Fetch current MCP tools and cart state
-    mcp_tools = await mcp_client.list_tools()
+    # Fetch current MCP tools and cart state concurrently to reduce latency
+    mcp_tools, cart_res = await asyncio.gather(
+        mcp_client.list_tools(),
+        mcp_client.call_tool("view_cart", {}),
+    )
     openai_tools = _mcp_tools_to_openai_schema(mcp_tools)
-    cart_res = await mcp_client.call_tool("view_cart", {})
     cart_data = cart_res["data"] if cart_res["ok"] else None
     if cart_data:
         yield _sse("cart", cart_data)
 
-    # Build message history for LLM
+    # Build message history for LLM (trimmed to last 10 messages for lower latency)
     sys_prompt = build_system_prompt(
         city=profile_city,
         effective_diet=session_diet,
@@ -285,7 +392,7 @@ async def run_genie_turn(
         cart_summary=cart_data,
     )
     llm_messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
-    recent_msgs = conv.messages[-16:]
+    recent_msgs = conv.messages[-10:]
     for m in recent_msgs:
         llm_messages.append({"role": m.role, "content": m.content})
 

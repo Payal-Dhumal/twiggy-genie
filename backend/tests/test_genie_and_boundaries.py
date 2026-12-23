@@ -218,3 +218,86 @@ async def test_genie_two_turn_confirm_and_yes_but_change(db, test_db_url):
             )
         )
         assert any(e == "order_status" for e, _ in ev4)
+
+
+@pytest.mark.asyncio
+async def test_genie_place_order_asks_payment_and_places_fast(db, test_db_url):
+    """User says 'place my order' -> asks payment method -> asks safe UPI detail -> places order (0 LLM calls)."""
+    user, token = create_eval_user_and_token(db, diet="veg", allergens=[], city="Bengaluru")
+    safe_dish = db.execute(
+        select(Dish)
+        .join(Restaurant, Dish.restaurant_id == Restaurant.id)
+        .where(
+            Restaurant.city == "Bengaluru",
+            Restaurant.is_open.is_(True),
+            Restaurant.open_hours == "10:00-23:00",
+            Dish.veg_type == "veg",
+            Dish.price < 400,
+        )
+        .limit(1)
+    ).scalar_one()
+
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        mcp_client = MCPToolClient(
+            mcp_url="http://localhost:8000/mcp",
+            bearer_token=token,
+            transport=httpx.ASGITransport(app=app),
+        )
+        # Seed cart directly via MCP
+        add_res = await mcp_client.call_tool("add_to_cart", {"dish_id": safe_dish.id, "quantity": 1})
+        assert add_res["ok"]
+
+        # Turn 1: user says "place my order" -> fast-path preview + ask payment method (no LLM)
+        ev1 = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message="place my order",
+                conversation_id=None,
+                mcp_client=mcp_client,
+                llm_client=ScriptedFakeLLM([]),
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        conv_id = next(p["conversation_id"] for e, p in ev1 if e == "done")
+        text1 = "".join(p["text"] for e, p in ev1 if e == "token").lower()
+        assert "upi" in text1 and "card" in text1 and "cash on delivery" in text1
+        assert any(e == "preview" for e, _ in ev1)
+
+        # Turn 2: user selects UPI -> asks for UPI ID
+        ev2 = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message="UPI",
+                conversation_id=conv_id,
+                mcp_client=mcp_client,
+                llm_client=ScriptedFakeLLM([]),
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        text2 = "".join(p["text"] for e, p in ev2 if e == "token").lower()
+        assert "upi id" in text2
+
+        # Turn 3: user gives UPI ID -> masks it and places order automatically
+        ev3 = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message="arjun@upi",
+                conversation_id=conv_id,
+                mcp_client=mcp_client,
+                llm_client=ScriptedFakeLLM([]),
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        text3 = "".join(p["text"] for e, p in ev3 if e == "token")
+        assert any(e == "order_status" for e, _ in ev3)
+        assert "Order placed!" in text3
+        assert "a***@upi" in text3
+        assert "arjun@upi" not in text3
+

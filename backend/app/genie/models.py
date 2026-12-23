@@ -30,6 +30,9 @@ class GenieConversation(Base):
     pending_total: Mapped[int | None] = mapped_column(Integer, nullable=True)
     pending_needs_high_value_ack: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     pending_high_value_confirmed_once: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    payment_stage: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    payment_method: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    payment_summary: Mapped[str | None] = mapped_column(String(120), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
 

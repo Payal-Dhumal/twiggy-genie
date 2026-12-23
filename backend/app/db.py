@@ -65,10 +65,27 @@ def SessionLocal() -> Session:
 
 
 def init_db() -> None:
+    from sqlalchemy import text
+
     from backend.app.commerce import models as _commerce_models  # noqa: F401
     from backend.app.genie import models as _genie_models  # noqa: F401
 
-    Base.metadata.create_all(bind=get_engine())
+    engine = get_engine()
+    Base.metadata.create_all(bind=engine)
+
+    # Lightweight additive column migration for existing SQLite/Postgres DBs
+    add_cols = [
+        "ALTER TABLE genie_conversations ADD COLUMN payment_stage VARCHAR(32)",
+        "ALTER TABLE genie_conversations ADD COLUMN payment_method VARCHAR(32)",
+        "ALTER TABLE genie_conversations ADD COLUMN payment_summary VARCHAR(120)",
+    ]
+    with engine.connect() as conn:
+        for stmt in add_cols:
+            try:
+                conn.execute(text(stmt))
+                conn.commit()
+            except Exception:
+                conn.rollback()
 
 
 def get_db() -> Generator[Session, None, None]:

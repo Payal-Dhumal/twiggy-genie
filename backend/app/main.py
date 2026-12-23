@@ -25,7 +25,13 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        import threading
+        from backend.app.voice import tts as voice_tts
+
         init_db()
+        # Pre-warm local mesm-tts in background so the very first voice reply is instant (~64 ms)
+        if voice_tts.mesm_tts_available():
+            threading.Thread(target=voice_tts.get_mesm_tts, daemon=True).start()
         async with mcp_server.session_manager.run():
             yield
 

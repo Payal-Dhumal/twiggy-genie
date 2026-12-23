@@ -60,6 +60,7 @@ class OpenAICompatibleLLM:
             "model": self.model,
             "messages": messages,
             "temperature": 0.1,
+            "max_tokens": 300,
         }
         if tools:
             kwargs["tools"] = tools
