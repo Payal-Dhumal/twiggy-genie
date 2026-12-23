@@ -97,6 +97,9 @@ def transcribe_pcm16(pcm_bytes: bytes, sample_rate: int = 16000) -> str:
         audio,
         language="en",
         beam_size=1,
+        best_of=1,
+        temperature=0.0,
+        condition_on_previous_text=False,
         # Client already gates audio with RMS speech detection; Silero vad_filter=True
         # was stripping short utterances to empty text before reaching the LLM.
         vad_filter=False,

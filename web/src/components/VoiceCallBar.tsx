@@ -17,10 +17,10 @@ interface VoiceCallBarProps {
 }
 
 const TARGET_SAMPLE_RATE = 16000;
-const BASE_SPEECH_RMS_THRESHOLD = 0.014;
-const SILENCE_MS_TO_END = 950;
-const MIN_SPEECH_MS = 250;
-const MAX_UTTERANCE_MS = 10000;
+const BASE_SPEECH_RMS_THRESHOLD = 0.016;
+const SILENCE_MS_TO_END = 550;
+const MIN_SPEECH_MS = 200;
+const MAX_UTTERANCE_MS = 6500;
 
 function downsampleToInt16(buffer: Float32Array, inputRate: number, targetRate: number): Int16Array {
   if (inputRate === targetRate) {
@@ -428,7 +428,7 @@ export function VoiceCallBar({
         }
         audioCtxRef.current = audioCtx;
         const source = audioCtx.createMediaStreamSource(stream);
-        const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+        const processor = audioCtx.createScriptProcessor(2048, 1, 1);
         const zeroGain = audioCtx.createGain();
         zeroGain.gain.value = 0;
         processorRef.current = processor;
@@ -449,7 +449,7 @@ export function VoiceCallBar({
           if (!inSpeechRef.current) {
             noiseFloorRef.current = noiseFloorRef.current * 0.92 + rms * 0.08;
           }
-          const dynamicThreshold = Math.max(BASE_SPEECH_RMS_THRESHOLD, noiseFloorRef.current * 2.4);
+          const dynamicThreshold = Math.max(BASE_SPEECH_RMS_THRESHOLD, noiseFloorRef.current * 2.8);
 
           if (rms > dynamicThreshold) {
             if (!inSpeechRef.current) {
