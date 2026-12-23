@@ -33,6 +33,7 @@ class GenieConversation(Base):
     payment_stage: Mapped[str | None] = mapped_column(String(32), nullable=True)
     payment_method: Mapped[str | None] = mapped_column(String(32), nullable=True)
     payment_summary: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    short_term_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
 
@@ -41,6 +42,25 @@ class GenieConversation(Base):
         cascade="all, delete-orphan",
         order_by="GenieMessage.created_at",
     )
+
+
+class GenieUserMemory(Base):
+    """Persistent long-term memory per user (preferences & recent order habits).
+
+    Never loosens server-enforced profile diet/allergen rules.
+    """
+
+    __tablename__ = "genie_user_memory"
+
+    user_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    favorite_cuisines_json: Mapped[list[str]] = mapped_column("favorite_cuisines", JSON, default=list, nullable=False)
+    favorite_dishes_json: Mapped[list[str]] = mapped_column("favorite_dishes", JSON, default=list, nullable=False)
+    spice_preference: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    preferred_payment_method: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    typical_budget: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    notes_json: Mapped[list[str]] = mapped_column("notes", JSON, default=list, nullable=False)
+    recent_orders_json: Mapped[list[dict]] = mapped_column("recent_orders", JSON, default=list, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
 
 
 class GenieMessage(Base):

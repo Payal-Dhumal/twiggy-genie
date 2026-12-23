@@ -301,3 +301,51 @@ async def test_genie_place_order_asks_payment_and_places_fast(db, test_db_url):
         assert "a***@upi" in text3
         assert "arjun@upi" not in text3
 
+
+@pytest.mark.asyncio
+async def test_genie_long_and_short_term_memory(db, test_db_url):
+    """Long-term preferences persist across chats; short-term summary captures older turns."""
+    from backend.app.genie.memory import (
+        format_memory_context,
+        get_or_create_memory,
+        record_placed_order,
+        update_memory_from_message,
+        update_short_term_summary,
+    )
+    from backend.app.genie.models import GenieConversation, GenieMessage
+
+    user, _ = create_eval_user_and_token(db, diet="veg", allergens=[], city="Bengaluru")
+    update_memory_from_message(db, user.id, "I love South Indian and spicy food, under ₹350", budget=350)
+    record_placed_order(
+        db,
+        user.id,
+        {"restaurant_name": "Chaat Hub 1", "total": 240, "items": [{"name": "Masala Dosa"}]},
+        payment_method="upi",
+        payment_summary="UPI (a***@upi)",
+    )
+
+    mem = get_or_create_memory(db, user.id)
+    assert "South Indian" in mem.favorite_cuisines_json
+    assert mem.spice_preference == "spicy"
+    assert mem.typical_budget == 350
+    assert mem.preferred_payment_method == "upi"
+    assert "Masala Dosa" in mem.favorite_dishes_json
+
+    conv = GenieConversation(user_id=user.id, title="Memory test")
+    db.add(conv)
+    db.flush()
+    for i in range(12):
+        db.add(GenieMessage(conversation_id=conv.id, role="user", content=f"Turn {i} request"))
+    db.commit()
+    db.refresh(conv)
+
+    summary = update_short_term_summary(db, conv, keep_recent=8)
+    assert summary and "Turn 0 request" in summary
+
+    ctx = format_memory_context(mem, summary)
+    assert "South Indian" in ctx
+    assert "Masala Dosa" in ctx
+    assert "UPI" in ctx
+    assert "Turn 0 request" in ctx
+
+

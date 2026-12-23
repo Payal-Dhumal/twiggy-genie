@@ -28,6 +28,12 @@ from backend.app.genie.constraints import (
 )
 from backend.app.genie.llm import LLMClient, OpenAICompatibleLLM, estimate_cost_usd
 from backend.app.genie.mcp_client import MCPToolClient
+from backend.app.genie.memory import (
+    format_memory_context,
+    record_placed_order,
+    update_memory_from_message,
+    update_short_term_summary,
+)
 from backend.app.genie.models import GenieConversation, GenieMessage
 from backend.app.genie.prompts import build_system_prompt
 
@@ -187,6 +193,10 @@ async def run_genie_turn(
     session_allergens = merge_allergens(profile_allergens or [], conv.extra_excluded_allergens_json)
     session_diet = strictest_diet(profile_diet, conv.diet_override) or "nonveg"
 
+    # Update persistent long-term memory & rolling short-term summary (0 LLM calls)
+    user_mem = update_memory_from_message(db, user_id, message, budget=extracted.max_price)
+    short_summary = update_short_term_summary(db, conv, keep_recent=10)
+
     def _clear_pending() -> None:
         conv.pending_confirmation_id = None
         conv.pending_total = None
@@ -227,6 +237,7 @@ async def run_genie_turn(
         tool_trace.append({"name": "place_order", "arguments": place_args, "ok": res["ok"], "result": res.get("data") or res.get("error")})
 
         pay_label = payment_note or conv.payment_summary
+        pay_method = conv.payment_method
         _clear_pending()
 
         if res["ok"]:
@@ -241,10 +252,15 @@ async def run_genie_turn(
                 mcp_client.call_tool("track_order", {"order_id": order_data["order_id"]}),
                 mcp_client.call_tool("view_cart", {}),
             )
-            if track_res["ok"]:
-                yield _sse("order_status", track_res["data"])
-            else:
-                yield _sse("order_status", order_data)
+            full_order = track_res["data"] if track_res["ok"] else order_data
+            record_placed_order(
+                db,
+                user_id,
+                full_order,
+                payment_method=pay_method,
+                payment_summary=pay_label,
+            )
+            yield _sse("order_status", full_order)
             if cart_res["ok"]:
                 yield _sse("cart", cart_res["data"])
             yield _sse("token", {"text": reply})
@@ -383,13 +399,15 @@ async def run_genie_turn(
     if cart_data:
         yield _sse("cart", cart_data)
 
-    # Build message history for LLM (trimmed to last 10 messages for lower latency)
+    # Build message history for LLM (short-term rolling summary + last 10 messages + long-term memory)
+    mem_context = format_memory_context(user_mem, short_summary)
     sys_prompt = build_system_prompt(
         city=profile_city,
         effective_diet=session_diet,
         effective_allergens=session_allergens,
         budget=conv.max_price if conv.max_price is not None else profile_budget,
         cart_summary=cart_data,
+        memory_context=mem_context,
     )
     llm_messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
     recent_msgs = conv.messages[-10:]

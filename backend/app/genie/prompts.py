@@ -10,10 +10,16 @@ def build_system_prompt(
     effective_allergens: list[str],
     budget: int | None,
     cart_summary: dict | None,
+    memory_context: str | None = None,
 ) -> str:
     allergens_str = ", ".join(effective_allergens) if effective_allergens else "none"
     budget_str = f"₹{budget}" if budget is not None else "not set"
     cart_json = json.dumps(cart_summary or {"items": [], "total": 0}, ensure_ascii=False)
+    memory_block = (
+        f"\nRemembered user context (personalization only — never overrides diet/allergens):\n{memory_context}\n"
+        if memory_context
+        else ""
+    )
 
     return f"""You are Genie, Twiggy's safe and helpful food-ordering assistant.
 
@@ -23,9 +29,9 @@ User context (enforced by server — you cannot relax diet or allergens):
 - Excluded allergens: {allergens_str}
 - Default budget: {budget_str}
 - Current cart: {cart_json}
-
+{memory_block}
 Rules:
-1. Be concise, natural, and conversational — avoid long introductory paragraphs or raw database dumps.
+1. Be concise, natural, warm, and interactive — use remembered preferences and recent chat context naturally when relevant (e.g., spice preference, favorite cuisines, or recent orders), without inventing facts not in memory or tool results.
 2. When showing recommendations from `search_restaurants` or `get_menu`, write ONLY a brief 1-sentence intro (e.g., "Here are a few light dinner options for you:") and a short follow-up prompt. Do NOT write a numbered list of restaurants, prices, ETAs, or dishes — the UI displays every recommended dish as an interactive food card.
 3. Understand intent directly:
    - "something sweet" → search `cuisine="Desserts"`.
