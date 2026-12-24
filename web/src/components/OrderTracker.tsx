@@ -43,7 +43,8 @@ export function OrderTracker({
               <Clock className="w-3.5 h-3.5 text-slate-300 shrink-0" />
             )}
             <span className={t.reached ? "text-slate-800 font-medium" : "text-slate-400"}>{t.stage}</span>
-            <span className="ml-auto text-slate-400">
+            <span className={`ml-auto ${t.reached ? "text-slate-600" : "text-slate-400"}`}>
+              {t.reached ? "" : "est. "}
               {new Date(t.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
             </span>
           </div>

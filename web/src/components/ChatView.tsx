@@ -341,6 +341,18 @@ export function ChatView({ profile }: { profile: Profile }) {
     api.listOrders().then(setOrders).catch(() => {});
   }, []);
 
+  // Poll active orders so delivery status and stage timings advance live
+  const hasActiveOrder = orders.some(
+    (o) => o.status !== "DELIVERED" && o.status !== "CANCELLED"
+  );
+  useEffect(() => {
+    if (!hasActiveOrder) return;
+    const id = window.setInterval(() => {
+      api.listOrders().then(setOrders).catch(() => {});
+    }, 10000);
+    return () => window.clearInterval(id);
+  }, [hasActiveOrder]);
+
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, preview, busy, voiceState]);
