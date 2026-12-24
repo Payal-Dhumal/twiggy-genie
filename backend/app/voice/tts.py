@@ -26,6 +26,7 @@ from typing import Any
 import numpy as np
 
 from backend.app.config import ROOT_DIR
+from backend.app.voice.lang_detect import LangDetection, detect_language
 
 logger = logging.getLogger(__name__)
 
@@ -336,6 +337,25 @@ async def synthesize_with_fallback_async(text: str) -> tuple[bytes | None, str, 
         raise
     finally:
         _inflight.pop(mkey, None)
+
+
+async def synthesize_routed_async(text: str) -> tuple[bytes | None, str, bool, LangDetection]:
+    """Language-aware TTS routing:
+
+    - Pure English (`en`): local mesm-tts (~3.4 MB, ~64 ms) -> Piper -> browser (`en-IN`).
+    - Hinglish / Hindi (`hinglish` | `hi-latn` | `hi`): skip English-only local engines
+      and route straight to zero-latency browser `speechSynthesis` with the right locale
+      (`en-IN` for Roman Hinglish, `hi-IN` for Devanagari/Hindi).
+    """
+    spoken = clean_text_for_speech(text)
+    det = detect_language(spoken)
+    if not spoken:
+        return None, "browser", False, det
+    if not det.use_english_local_tts:
+        logger.info("TTS routed to browser (%s, lang=%s, conf=%.2f)", det.tts_locale, det.lang, det.confidence)
+        return None, "browser", False, det
+    wav, engine, cache_hit = await synthesize_with_fallback_async(spoken)
+    return wav, engine, cache_hit, det
 
 
 def synthesize_with_fallback(text: str) -> tuple[bytes | None, str]:

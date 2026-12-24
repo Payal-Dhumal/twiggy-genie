@@ -1,4 +1,12 @@
-"""CPU-friendly Faster-Whisper speech-to-text adapter (lazy-loaded for 8 GB RAM)."""
+"""Pluggable speech-to-text adapter for English & Hinglish.
+
+Providers (`STT_PROVIDER` env var):
+- `sarvam`: Sarvam Saaras (`translit` mode -> Romanized Hinglish, low latency, hosted)
+- `groq`: Groq `whisper-large-v3-turbo` (multilingual, low latency, hosted)
+- `local` (default fallback): CPU-friendly Faster-Whisper (`tiny.en`, int8, vad_filter=False)
+
+Note: Hosted providers (`sarvam`, `groq`) send audio to a third party.
+"""
 
 from __future__ import annotations
 
@@ -9,11 +17,17 @@ import threading
 import wave
 from typing import Any
 
+import httpx
+
 logger = logging.getLogger(__name__)
 
 _lock = threading.Lock()
 _model: Any | None = None
 _model_name: str = os.getenv("WHISPER_MODEL", "tiny.en")
+_DEFAULT_PROMPT = (
+    "Twiggy food ordering: dosa, biryani, paneer, masala, chaat, idli, paratha, "
+    "moongfali, peanut, dairy, doodh, gluten, soy, kaju, jain, veg, spicy, COD, UPI, haan, nahi."
+)
 
 
 def _pcm16_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
@@ -53,7 +67,16 @@ def get_whisper_model() -> Any:
     return _model
 
 
+def get_stt_provider() -> str:
+    return os.getenv("STT_PROVIDER", "local").strip().lower() or "local"
+
+
 def stt_available() -> bool:
+    provider = get_stt_provider()
+    if provider == "sarvam" and os.getenv("SARVAM_API_KEY", "").strip():
+        return True
+    if provider == "groq" and os.getenv("GROQ_API_KEY", "").strip():
+        return True
     try:
         import faster_whisper  # noqa: F401
 
@@ -62,21 +85,80 @@ def stt_available() -> bool:
         return False
 
 
-def transcribe_pcm16(pcm_bytes: bytes, sample_rate: int = 16000) -> str:
-    """Transcribe raw mono 16-bit PCM audio bytes using Faster-Whisper on CPU.
+def _transcribe_sarvam(wav_bytes: bytes, api_key: str, *, mode: str = "translit") -> str:
+    """Sarvam Saaras STT (`mode=translit` yields Romanized Hinglish for Latin constraint rules)."""
+    url = os.getenv("SARVAM_STT_URL", "https://api.sarvam.ai/speech-to-text").strip()
+    model = os.getenv("SARVAM_STT_MODEL", "saaras:v3").strip()
+    with httpx.Client(timeout=8.0) as client:
+        resp = client.post(
+            url,
+            headers={"api-subscription-key": api_key},
+            files={"file": ("utterance.wav", wav_bytes, "audio/wav")},
+            data={"model": model, "mode": mode},
+        )
+        resp.raise_for_status()
+        data = resp.json() or {}
+        return str(data.get("transcript") or data.get("text") or "").strip()
 
-    Passes a float32 numpy array directly to avoid PyAV decoding incompatibilities
-    (e.g. av>=19 removing metadata_errors) and skip WAV/FFmpeg overhead.
+
+def _transcribe_groq(wav_bytes: bytes, api_key: str, *, prompt: str = _DEFAULT_PROMPT) -> str:
+    """Groq hosted Whisper (`whisper-large-v3-turbo`) with food-term prompt biasing."""
+    url = os.getenv("GROQ_STT_URL", "https://api.groq.com/openai/v1/audio/transcriptions").strip()
+    model = os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo").strip()
+    with httpx.Client(timeout=8.0) as client:
+        resp = client.post(
+            url,
+            headers={"Authorization": f"Bearer {api_key}"},
+            files={"file": ("utterance.wav", wav_bytes, "audio/wav")},
+            data={"model": model, "prompt": prompt, "temperature": "0"},
+        )
+        resp.raise_for_status()
+        data = resp.json() or {}
+        return str(data.get("text") or "").strip()
+
+
+def transcribe_pcm16(pcm_bytes: bytes, sample_rate: int = 16000) -> str:
+    """Transcribe raw mono 16-bit PCM audio bytes using configured STT_PROVIDER with local fallback.
+
+    Passes a float32 numpy array directly for local Faster-Whisper to avoid PyAV decoding
+    incompatibilities (e.g. av>=19 removing metadata_errors) and skip WAV/FFmpeg overhead.
     """
     if not pcm_bytes or len(pcm_bytes) < sample_rate // 2:  # < 0.25s audio
         return ""
     import numpy as np
 
-    # Ensure even byte length for int16 view
     trimmed = pcm_bytes[: len(pcm_bytes) - (len(pcm_bytes) % 2)]
     audio = np.frombuffer(trimmed, dtype=np.int16).astype(np.float32) / 32768.0
 
-    # Resample linearly if caller sent a non-16kHz rate
+    # Quick RMS check to skip pure silence without dropping short real speech
+    rms = float(np.sqrt(np.mean(audio * audio)))
+    if rms < 0.005:
+        logger.info("STT skipped: near-silence audio (rms=%.5f, duration=%.2fs)", rms, len(audio) / float(sample_rate))
+        return ""
+
+    provider = get_stt_provider()
+    if provider == "sarvam":
+        api_key = os.getenv("SARVAM_API_KEY", "").strip()
+        if api_key:
+            try:
+                wav_bytes = _pcm16_to_wav_bytes(trimmed, sample_rate=sample_rate)
+                text = _transcribe_sarvam(wav_bytes, api_key)
+                logger.info("STT [sarvam] transcribed: %r", text)
+                return text
+            except Exception as exc:
+                logger.warning("Sarvam STT failed, falling back to local: %s", exc)
+    elif provider == "groq":
+        api_key = os.getenv("GROQ_API_KEY", "").strip()
+        if api_key:
+            try:
+                wav_bytes = _pcm16_to_wav_bytes(trimmed, sample_rate=sample_rate)
+                text = _transcribe_groq(wav_bytes, api_key)
+                logger.info("STT [groq] transcribed: %r", text)
+                return text
+            except Exception as exc:
+                logger.warning("Groq STT failed, falling back to local: %s", exc)
+
+    # Local fallback: Faster-Whisper (tiny.en, int8)
     if sample_rate != 16000 and len(audio) > 1:
         duration = len(audio) / float(sample_rate)
         target_len = max(1, int(round(duration * 16000)))
@@ -85,12 +167,6 @@ def transcribe_pcm16(pcm_bytes: bytes, sample_rate: int = 16000) -> str:
             np.arange(len(audio)),
             audio,
         ).astype(np.float32)
-
-    # Quick RMS check to skip pure silence without dropping short real speech
-    rms = float(np.sqrt(np.mean(audio * audio)))
-    if rms < 0.005:
-        logger.info("STT skipped: near-silence audio (rms=%.5f, duration=%.2fs)", rms, len(audio) / 16000.0)
-        return ""
 
     model = get_whisper_model()
     segments, _info = model.transcribe(
@@ -106,5 +182,5 @@ def transcribe_pcm16(pcm_bytes: bytes, sample_rate: int = 16000) -> str:
     )
     text = " ".join(seg.text.strip() for seg in segments if seg.text and seg.text.strip())
     result = text.strip()
-    logger.info("STT transcribed (%.2fs, rms=%.4f): %r", len(audio) / 16000.0, rms, result)
+    logger.info("STT [local] transcribed (%.2fs, rms=%.4f): %r", len(audio) / 16000.0, rms, result)
     return result

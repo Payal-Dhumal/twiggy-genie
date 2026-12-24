@@ -25,7 +25,7 @@ from backend.app.config import get_settings
 from backend.app.db import SessionLocal
 from backend.app.genie.agent import run_genie_turn
 from backend.app.genie.mcp_client import MCPToolClient
-from backend.app.voice import stt, tts
+from backend.app.voice import lang_detect, stt, tts
 
 logger = logging.getLogger(__name__)
 
@@ -69,8 +69,8 @@ class SpeakRequest(BaseModel):
 
 @router.post("/speak")
 async def speak_text(payload: SpeakRequest, _user=Depends(get_current_user)):
-    """Synthesize (or serve from cache) WAV audio for a chat message reply."""
-    spoken_wav, engine, cache_hit = await tts.synthesize_with_fallback_async(payload.text)
+    """Synthesize (or serve from cache) WAV audio using language-aware TTS routing."""
+    spoken_wav, engine, cache_hit, det = await tts.synthesize_routed_async(payload.text)
     if spoken_wav:
         return Response(
             content=spoken_wav,
@@ -78,18 +78,29 @@ async def speak_text(payload: SpeakRequest, _user=Depends(get_current_user)):
             headers={
                 "X-TTS-Engine": engine,
                 "X-TTS-Cache": "HIT" if cache_hit else "MISS",
+                "X-TTS-Lang": det.lang,
+                "X-TTS-Locale": det.tts_locale,
                 "Cache-Control": "private, max-age=3600",
             },
         )
-    return Response(status_code=204, headers={"X-TTS-Engine": "browser"})
+    return Response(
+        status_code=204,
+        headers={
+            "X-TTS-Engine": "browser",
+            "X-TTS-Lang": det.lang,
+            "X-TTS-Locale": det.tts_locale,
+        },
+    )
 
 
 @router.get("/status")
 def voice_status():
     return {
+        "stt_provider": stt.get_stt_provider(),
         "stt_engine": "faster-whisper" if stt.stt_available() else "unavailable",
         "stt_model": stt._model_name,
         "tts_engine": tts.preferred_tts_engine(),
+        "lang_detector": "heuristic-hinglish-v1",
         "piper_voice_path": str(tts.get_piper_voice_path()),
         "piper_model_present": tts.get_piper_voice_path().exists(),
     }
@@ -151,8 +162,9 @@ async def voice_ws(websocket: WebSocket):
     async def process_turn(text: str) -> None:
         nonlocal conversation_id
         try:
-            logger.info("Voice LLM turn start: %r", text)
-            await send_json({"type": "transcript", "role": "user", "text": text})
+            det = lang_detect.detect_language(text)
+            logger.info("Voice LLM turn start (lang=%s, conf=%.2f): %r", det.lang, det.confidence, text)
+            await send_json({"type": "transcript", "role": "user", "text": text, "lang": det.lang})
             await send_json({"type": "status", "state": "thinking"})
 
             assistant_parts: list[str] = []
@@ -179,8 +191,8 @@ async def voice_ws(websocket: WebSocket):
                     if ev_name == "token":
                         assistant_parts.append(ev_data.get("text", ""))
                         buffered_events.append((ev_name, ev_data))
-                    elif ev_name in ("cart", "preview", "order_status", "tool_start", "tool_result"):
-                        # Emit state-mutation & tool events immediately so cart/orders never wait on TTS
+                    elif ev_name in ("cards", "cart", "preview", "order_status", "tool_start", "tool_result"):
+                        # Emit state-mutation, cards & tool events immediately so UI never waits on TTS
                         await send_json({"type": "genie_event", "event": ev_name, "data": ev_data})
                     else:
                         buffered_events.append((ev_name, ev_data))
@@ -192,11 +204,13 @@ async def voice_ws(websocket: WebSocket):
                 await unlock_and_listen()
                 return
 
-            # Keep status in `thinking` (shimmer animation) while preparing TTS audio
-            spoken_wav, active_tts, cache_hit = await tts.synthesize_with_fallback_async(reply_text)
+            # Keep status in `thinking` (shimmer animation) while preparing language-routed TTS audio
+            spoken_wav, active_tts, cache_hit, tts_det = await tts.synthesize_routed_async(reply_text)
             logger.info(
-                "Voice TTS ready: engine=%s cache=%s bytes=%d",
+                "Voice TTS ready: engine=%s lang=%s locale=%s cache=%s bytes=%d",
                 active_tts,
+                tts_det.lang,
+                tts_det.tts_locale,
                 "HIT" if cache_hit else "MISS",
                 len(spoken_wav) if spoken_wav else 0,
             )
@@ -205,7 +219,15 @@ async def voice_ws(websocket: WebSocket):
             for ev_name, ev_data in buffered_events:
                 await send_json({"type": "genie_event", "event": ev_name, "data": ev_data})
 
-            await send_json({"type": "tts_start", "engine": active_tts, "text": reply_text})
+            await send_json(
+                {
+                    "type": "tts_start",
+                    "engine": active_tts,
+                    "lang": tts_det.lang,
+                    "locale": tts_det.tts_locale,
+                    "text": reply_text,
+                }
+            )
             if spoken_wav:
                 await send_bytes(spoken_wav)
             await send_json({"type": "tts_end"})
