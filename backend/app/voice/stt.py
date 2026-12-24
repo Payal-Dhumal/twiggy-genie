@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 _lock = threading.Lock()
 _model: Any | None = None
-_model_name: str = os.getenv("WHISPER_MODEL", "tiny.en")
+_model_name: str = os.getenv("WHISPER_MODEL", "base")
 _DEFAULT_PROMPT = (
     "Twiggy food ordering: dosa, biryani, paneer, masala, chaat, idli, paratha, "
     "moongfali, peanut, dairy, doodh, gluten, soy, kaju, jain, veg, spicy, COD, UPI, haan, nahi."
@@ -169,18 +169,30 @@ def transcribe_pcm16(pcm_bytes: bytes, sample_rate: int = 16000) -> str:
         ).astype(np.float32)
 
     model = get_whisper_model()
-    segments, _info = model.transcribe(
+    is_english_only = _model_name.lower().endswith(".en")
+    env_lang = os.getenv("WHISPER_LANGUAGE", "").strip()
+    transcribe_lang = "en" if is_english_only else (env_lang or None)
+    segments, info = model.transcribe(
         audio,
-        language="en",
+        language=transcribe_lang,
         beam_size=1,
         best_of=1,
         temperature=0.0,
         condition_on_previous_text=False,
+        initial_prompt=None if is_english_only else _DEFAULT_PROMPT,
         # Client already gates audio with RMS speech detection; Silero vad_filter=True
         # was stripping short utterances to empty text before reaching the LLM.
         vad_filter=False,
     )
     text = " ".join(seg.text.strip() for seg in segments if seg.text and seg.text.strip())
     result = text.strip()
-    logger.info("STT [local] transcribed (%.2fs, rms=%.4f): %r", len(audio) / 16000.0, rms, result)
+    detected_lang = getattr(info, "language", transcribe_lang or "auto")
+    logger.info(
+        "STT [local:%s lang=%s] transcribed (%.2fs, rms=%.4f): %r",
+        _model_name,
+        detected_lang,
+        len(audio) / 16000.0,
+        rms,
+        result,
+    )
     return result
