@@ -45,6 +45,7 @@ interface RestaurantOption {
   rating: number;
   eta_minutes: number;
   is_open: boolean;
+  open_hours?: string;
   dishes: DishOption[];
 }
 
@@ -54,6 +55,8 @@ interface FlatFoodCard {
   restaurantRating: number;
   dish: DishOption;
   etaMinutes: number;
+  isOpen: boolean;
+  openHours?: string;
 }
 
 function dietBadge(dish: DishOption): { label: string; cls: string } | null {
@@ -76,20 +79,21 @@ function extractFoodCards(trace?: ToolTraceItem[], assistantContent?: string): F
   if (!trace || !trace.length) return [];
   const replyLower = (assistantContent || "").toLowerCase();
 
-  const allRestaurants: RestaurantOption[] = [];
+  const allCandidates: RestaurantOption[] = [];
   for (let i = trace.length - 1; i >= 0; i--) {
     const t = trace[i];
     if (!t.ok || !t.result || typeof t.result !== "object") continue;
     const res = t.result as Record<string, any>;
     if (t.name === "search_restaurants" && Array.isArray(res.restaurants)) {
       for (const r of res.restaurants) {
-        if (r && r.is_open && Array.isArray(r.matching_dishes) && r.matching_dishes.length > 0) {
-          allRestaurants.push({
+        if (r && Array.isArray(r.matching_dishes) && r.matching_dishes.length > 0) {
+          allCandidates.push({
             id: r.id,
             name: r.name,
             rating: r.rating,
             eta_minutes: r.eta_minutes,
             is_open: Boolean(r.is_open),
+            open_hours: typeof r.open_hours === "string" ? r.open_hours : undefined,
             dishes: r.matching_dishes,
           });
         }
@@ -97,17 +101,22 @@ function extractFoodCards(trace?: ToolTraceItem[], assistantContent?: string): F
       break;
     }
     if (t.name === "get_menu" && Array.isArray(res.dishes) && res.dishes.length > 0) {
-      allRestaurants.push({
+      allCandidates.push({
         id: res.restaurant_id,
         name: res.restaurant_name,
         rating: res.rating,
         eta_minutes: res.eta_minutes,
         is_open: Boolean(res.is_open),
+        open_hours: typeof res.open_hours === "string" ? res.open_hours : undefined,
         dishes: res.dishes,
       });
       break;
     }
   }
+
+  // Prefer currently open restaurants; if none are open right now, still show options labeled Closed.
+  const openRestaurants = allCandidates.filter((r) => r.is_open);
+  const allRestaurants = openRestaurants.length > 0 ? openRestaurants : allCandidates;
 
   if (!allRestaurants.length) return [];
 
@@ -129,6 +138,8 @@ function extractFoodCards(trace?: ToolTraceItem[], assistantContent?: string): F
           restaurantRating: r.rating,
           dish: d,
           etaMinutes: typeof d.eta_minutes === "number" ? d.eta_minutes : r.eta_minutes,
+          isOpen: r.is_open,
+          openHours: r.open_hours,
         });
       }
     }
@@ -136,7 +147,7 @@ function extractFoodCards(trace?: ToolTraceItem[], assistantContent?: string): F
   if (matched.length > 0) return matched;
 
   // Otherwise (when the assistant gives a short 1-sentence intro without repeating a list),
-  // show 1 top distinct dish per open restaurant (up to 4 consistent cards).
+  // show 1 top distinct dish per restaurant (up to 4 consistent cards).
   const fallback: FlatFoodCard[] = [];
   for (const r of allRestaurants.slice(0, 4)) {
     const d = r.dishes[0];
@@ -150,6 +161,8 @@ function extractFoodCards(trace?: ToolTraceItem[], assistantContent?: string): F
       restaurantRating: r.rating,
       dish: d,
       etaMinutes: typeof d.eta_minutes === "number" ? d.eta_minutes : r.eta_minutes,
+      isOpen: r.is_open,
+      openHours: r.open_hours,
     });
   }
   return fallback;
@@ -204,6 +217,11 @@ function FoodRecommendationCards({
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                {!card.isOpen && (
+                  <span className="px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-700 font-medium">
+                    Closed{card.openHours ? ` (${card.openHours})` : ""}
+                  </span>
+                )}
                 {diet && (
                   <span className={`px-1.5 py-0.5 rounded border font-medium ${diet.cls}`}>{diet.label}</span>
                 )}
@@ -235,15 +253,19 @@ function FoodRecommendationCards({
 
             <button
               type="button"
-              disabled={disabled}
+              disabled={disabled || !card.isOpen}
               onClick={() => onAddToCart(card)}
               className={`w-full py-1.5 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition disabled:opacity-50 ${
-                isAdded
+                !card.isOpen
+                  ? "bg-slate-200 text-slate-600 cursor-not-allowed"
+                  : isAdded
                   ? "bg-emerald-600 text-white"
                   : "bg-twiggy-500 hover:bg-twiggy-600 text-white"
               }`}
             >
-              {isAdded ? (
+              {!card.isOpen ? (
+                <>Currently closed</>
+              ) : isAdded ? (
                 <>
                   <Check className="w-3.5 h-3.5" />
                   Added
