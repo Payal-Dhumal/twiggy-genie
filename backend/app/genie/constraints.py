@@ -176,7 +176,22 @@ def is_clear_no(text: str) -> bool:
 
 
 _PLACE_ORDER_RE = re.compile(
-    r"\b(place (?:my |the |this )?order|checkout|check out|complete (?:my |the )?order|proceed to (?:checkout|pay|payment)|order (?:now|it now)|finalize (?:my |the )?order|pay (?:now|and order))\b",
+    r"\b("
+    r"place (?:my |the |this )?order|"
+    r"place it|"
+    r"just place it|"
+    r"submit (?:my |the |this )?order|"
+    r"confirm and place(?: (?:my |the |this )?order)?|"
+    r"go ahead and (?:order|place(?: (?:my |the |this )?order)?)|"
+    r"checkout|check out|"
+    r"complete (?:my |the )?order|"
+    r"proceed to (?:checkout|pay|payment)|"
+    r"order (?:now|it|it now|this|this now)|"
+    r"book (?:it|my order|the order)|"
+    r"buy (?:it|now)|"
+    r"finalize (?:my |the )?order|"
+    r"pay (?:now|and order)"
+    r")\b",
     re.I,
 )
 
@@ -185,6 +200,10 @@ _CARD_METHOD_RE = re.compile(r"\b(card|debit|credit|visa|mastercard|rupay)\b", r
 _COD_METHOD_RE = re.compile(r"\b(cod|cash|cash on delivery|pay on delivery)\b", re.I)
 _UPI_ID_RE = re.compile(r"\b([a-zA-Z0-9._-]{2,})@([a-zA-Z]{2,})\b")
 _LAST4_RE = re.compile(r"\b(\d{4})\b")
+_CARD_LAST4_STRICT_RE = re.compile(
+    r"\b(?:card|debit|credit|visa|mastercard|rupay)\b(?:[^\d]{0,24})(\d{4,19})\b",
+    re.I,
+)
 
 
 def is_place_order_intent(text: str) -> bool:
@@ -219,4 +238,16 @@ def extract_card_last4(text: str) -> str | None:
         return "".join(digits[-4:])
     m = _LAST4_RE.search(text)
     return m.group(1) if m else None
+
+
+def extract_card_last4_strict(text: str) -> str | None:
+    """Extract card last 4 only when digits clearly follow a card keyword.
+
+    Prevents mistaking a budget/price (e.g. 'under 1500 using card') for card digits.
+    """
+    m = _CARD_LAST4_STRICT_RE.search(text)
+    if not m:
+        return None
+    digits = re.findall(r"\d", m.group(1))
+    return "".join(digits[-4:]) if len(digits) >= 4 else None
 

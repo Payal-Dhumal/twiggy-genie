@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from collections.abc import AsyncIterator
 from typing import Any
@@ -18,6 +19,7 @@ from backend.app.clock import now_utc
 from backend.app.genie.constraints import (
     detect_payment_method,
     extract_card_last4,
+    extract_card_last4_strict,
     extract_constraints,
     is_clear_no,
     is_clear_yes,
@@ -38,6 +40,41 @@ from backend.app.genie.models import GenieConversation, GenieMessage
 from backend.app.genie.prompts import build_system_prompt
 
 MAX_TOOL_CALLS = 8
+_HAS_DISCOVERY_OR_ADD_RE = re.compile(
+    r"\b(add|put|include|get me|i want|find|search|show|suggest|recommend|make it|change|remove|delete|replace)\b",
+    re.I,
+)
+
+
+def _resolve_payment_instruction(text: str) -> tuple[str | None, str | None, str | None, str | None]:
+    """Parse payment method and safe masked detail from a user instruction.
+
+    Returns (method, next_stage, ready_summary, follow_up_prompt).
+    """
+    method = detect_payment_method(text)
+    if method == "cod":
+        return "cod", None, "Cash on Delivery", None
+    if method == "upi":
+        masked = mask_upi_id(text)
+        if masked:
+            return "upi", None, f"UPI ({masked})", None
+        return (
+            "upi",
+            "awaiting_upi",
+            None,
+            "Got it — UPI selected. Please share your UPI ID (demo format like name@upi) so I can place your order.",
+        )
+    if method == "card":
+        last4 = extract_card_last4_strict(text)
+        if last4:
+            return "card", None, f"Card •••• {last4}", None
+        return (
+            "card",
+            "awaiting_card",
+            None,
+            "Got it — Card selected. Demo mode: please share your cardholder name and the last 4 digits only (never enter a real card number, CVV, or PIN).",
+        )
+    return None, "awaiting_method", None, None
 FORBIDDEN_LLM_TOOLS = {"place_order"}
 
 
@@ -336,46 +373,68 @@ async def run_genie_turn(
             yield _finish_assistant(reply)
             return
 
-    # 2b. Direct "place my order" / "checkout" fast-path (0 LLM calls)
-    if not confirm_button and is_place_order_intent(message):
-        if conv.pending_confirmation_id:
-            conv.payment_stage = "awaiting_method"
-            db.commit()
-            reply = (
-                f"Your order for ₹{conv.pending_total} is ready to place. "
-                "How would you like to pay: **UPI**, **Card**, or **Cash on Delivery**?"
-            )
-            yield _sse("token", {"text": reply})
-            yield _finish_assistant(reply)
-            return
-        tool_call_count += 1
-        yield _sse("tool_start", {"name": "preview_order", "arguments": {}})
-        prev_res = await mcp_client.call_tool("preview_order", {})
-        payload = prev_res.get("data") if prev_res["ok"] else prev_res.get("error")
-        yield _sse("tool_result", {"name": "preview_order", "ok": prev_res["ok"], "result": payload})
-        tool_trace.append({"name": "preview_order", "arguments": {}, "ok": prev_res["ok"], "result": payload})
-        if prev_res["ok"]:
+    async def _preview_and_auto_place_or_ask(
+        *,
+        use_existing_pending: bool = False,
+        prefix_text: str | None = None,
+    ) -> AsyncIterator[str]:
+        nonlocal tool_call_count
+        method, next_stage, ready_summary, follow_up = _resolve_payment_instruction(message)
+
+        if not (use_existing_pending and conv.pending_confirmation_id):
+            tool_call_count += 1
+            yield _sse("tool_start", {"name": "preview_order", "arguments": {}})
+            prev_res = await mcp_client.call_tool("preview_order", {})
+            payload = prev_res.get("data") if prev_res["ok"] else prev_res.get("error")
+            yield _sse("tool_result", {"name": "preview_order", "ok": prev_res["ok"], "result": payload})
+            tool_trace.append({"name": "preview_order", "arguments": {}, "ok": prev_res["ok"], "result": payload})
+            if not prev_res["ok"]:
+                err = prev_res.get("error") or {}
+                reply = err.get("message") or "Your cart is empty. Tell me what you'd like to eat first!"
+                yield _sse("token", {"text": reply})
+                yield _finish_assistant(reply)
+                return
             prev_data = prev_res["data"]
             conv.pending_confirmation_id = prev_data["confirmation_id"]
             conv.pending_total = int(prev_data["total"])
             conv.pending_needs_high_value_ack = bool(prev_data.get("needs_high_value_ack", False))
             conv.pending_high_value_confirmed_once = False
-            conv.payment_stage = "awaiting_method"
             db.commit()
             yield _sse("preview", prev_data)
-            reply = (
+            summary_intro = (
                 f"Ready to place your order from {prev_data['restaurant_name']} for ₹{prev_data['total']} "
                 f"(ETA {prev_data['eta_minutes']} min). "
+            )
+        else:
+            summary_intro = f"Your order for ₹{conv.pending_total} is ready to place. "
+
+        if ready_summary:
+            conv.payment_method = method
+            conv.payment_summary = ready_summary
+            conv.payment_stage = None
+            db.commit()
+            async for ev in _place_pending_order(ready_summary):
+                yield ev
+            return
+
+        conv.payment_method = method
+        conv.payment_stage = next_stage
+        db.commit()
+        lead = f"{prefix_text} " if prefix_text else ""
+        if follow_up:
+            reply = f"{lead}{summary_intro}{follow_up}"
+        else:
+            reply = (
+                f"{lead}{summary_intro}"
                 "Which payment method would you like: **UPI**, **Card**, or **Cash on Delivery**?"
             )
-            yield _sse("token", {"text": reply})
-            yield _finish_assistant(reply)
-            return
-        # Empty cart or guardrail error — let user know clearly
-        err = prev_res.get("error") or {}
-        reply = err.get("message") or "Your cart is empty. Tell me what you'd like to eat first!"
         yield _sse("token", {"text": reply})
         yield _finish_assistant(reply)
+
+    # 2b. Direct "place my order" / "checkout" / "order it with COD" fast-path (0 LLM calls)
+    if not confirm_button and is_place_order_intent(message) and not _HAS_DISCOVERY_OR_ADD_RE.search(message):
+        async for ev in _preview_and_auto_place_or_ask(use_existing_pending=True):
+            yield ev
         return
 
     # 2c. If a preview is pending and the WHOLE message is a clear yes (or Confirm button clicked)
@@ -416,6 +475,7 @@ async def run_genie_turn(
 
     llm = llm_client or OpenAICompatibleLLM()
     preview_shown_this_turn = False
+    added_to_cart_this_turn = False
     final_text = ""
 
     # 4. Hand-written tool-calling loop (max 8 tool calls)
@@ -492,6 +552,8 @@ async def run_genie_turn(
 
             if res["ok"] and tc.name in ("add_to_cart", "view_cart"):
                 yield _sse("cart", res["data"])
+                if tc.name == "add_to_cart":
+                    added_to_cart_this_turn = True
 
             if res["ok"] and tc.name == "preview_order":
                 preview_data = res["data"]
@@ -513,6 +575,13 @@ async def run_genie_turn(
         else:
             continue
         break
+
+    # If the user asked to add + place in one instruction (e.g. "add masala dosa and place my order with COD"),
+    # let Genie's code preview & auto-place once add_to_cart succeeded (LLM never gets place_order).
+    if is_place_order_intent(message) and added_to_cart_this_turn:
+        async for ev in _preview_and_auto_place_or_ask(use_existing_pending=bool(conv.pending_confirmation_id)):
+            yield ev
+        return
 
     if not final_text:
         if preview_shown_this_turn:
