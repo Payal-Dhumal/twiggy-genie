@@ -11,32 +11,46 @@ from dataclasses import dataclass, field
 # Strictness rank (higher = stricter)
 _DIET_RANK = {"nonveg": 0, "eggetarian": 1, "veg": 2, "jain": 3}
 
-# Allergen keyword -> canonical allergen name
+# Allergen keyword -> canonical allergen name (English + Hinglish, negation BEFORE or AFTER)
 _ALLERGEN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\b(no|without|avoid|exclude|allergic to|allergy to|free|bina)\b[^.,;]{0,25}\b(peanuts?|groundnuts?|moongfali|mungfali)\b", re.I), "peanut"),
+    (re.compile(r"\b(peanuts?|groundnuts?|moongfali|mungfali)\b[^.,;]{0,25}\b(nahi|nahin|mat|se allergy|allergy)\b", re.I), "peanut"),
     (re.compile(r"\b(peanut|groundnut|moongfali|mungfali)[\s-]?free\b", re.I), "peanut"),
     (re.compile(r"\b(no|without|avoid|exclude|allergic to|allergy to|free|bina)\b[^.,;]{0,25}\b(dairy|milk|lactose|cheese|butter|ghee|cream|curd|yogurt|paneer|doodh|dudh)\b", re.I), "dairy"),
+    (re.compile(r"\b(dairy|milk|lactose|cheese|butter|ghee|cream|curd|yogurt|paneer|doodh|dudh)\b[^.,;]{0,25}\b(nahi|nahin|mat|se allergy|allergy)\b", re.I), "dairy"),
     (re.compile(r"\b(dairy|milk|lactose)[\s-]?free\b", re.I), "dairy"),
     (re.compile(r"\b(no|without|avoid|exclude|allergic to|allergy to|free|bina)\b[^.,;]{0,25}\b(gluten|wheat|maida|atta|barley|rye)\b", re.I), "gluten"),
+    (re.compile(r"\b(gluten|wheat|maida|atta|barley|rye)\b[^.,;]{0,25}\b(nahi|nahin|mat|se allergy|allergy)\b", re.I), "gluten"),
     (re.compile(r"\b(gluten|wheat)[\s-]?free\b", re.I), "gluten"),
     (re.compile(r"\b(no|without|avoid|exclude|allergic to|allergy to|free|bina)\b[^.,;]{0,25}\b(soy|soya|soybean|tofu)\b", re.I), "soy"),
+    (re.compile(r"\b(soy|soya|soybean|tofu)\b[^.,;]{0,25}\b(nahi|nahin|mat|se allergy|allergy)\b", re.I), "soy"),
     (re.compile(r"\b(soy|soya)[\s-]?free\b", re.I), "soy"),
     (re.compile(r"\b(no|without|avoid|exclude|allergic to|allergy to|free|bina)\b[^.,;]{0,25}\b(tree[\s_-]?nuts?|almonds?|cashews?|kaju|walnuts?|pistachios?|badam|nuts?)\b", re.I), "tree_nut"),
+    (re.compile(r"\b(tree[\s_-]?nuts?|almonds?|cashews?|kaju|walnuts?|pistachios?|badam|nuts?)\b[^.,;]{0,25}\b(nahi|nahin|mat|se allergy|allergy)\b", re.I), "tree_nut"),
     (re.compile(r"\b(tree[\s_-]?nut|nut)[\s-]?free\b", re.I), "tree_nut"),
     (re.compile(r"\b(no|without|avoid|exclude|allergic to|allergy to|free|bina)\b[^.,;]{0,25}\b(eggs?|anda|ande)\b", re.I), "egg"),
+    (re.compile(r"\b(eggs?|anda|ande)\b[^.,;]{0,25}\b(nahi|nahin|mat|se allergy|allergy)\b", re.I), "egg"),
     (re.compile(r"\b(egg)[\s-]?free\b", re.I), "egg"),
     (re.compile(r"\b(no|without|avoid|exclude|allergic to|allergy to|free|bina)\b[^.,;]{0,25}\b(shellfish|prawns?|shrimp|crab|lobster|jhinga)\b", re.I), "shellfish"),
+    (re.compile(r"\b(shellfish|prawns?|shrimp|crab|lobster|jhinga)\b[^.,;]{0,25}\b(nahi|nahin|mat|se allergy|allergy)\b", re.I), "shellfish"),
     (re.compile(r"\b(shellfish|prawn|shrimp)[\s-]?free\b", re.I), "shellfish"),
 ]
 
-_JAIN_RE = re.compile(r"\b(jain)\b", re.I)
-_VEG_RE = re.compile(r"\b(vegetarian|pure[\s-]?veg|shakahari|i(?:'m| am)\s+veg|veg\s+only|only\s+veg)\b", re.I)
+_JAIN_RE = re.compile(r"\b(jain|jain hoon|main jain)\b", re.I)
+_VEG_RE = re.compile(r"\b(vegetarian|pure[\s-]?veg|shakahari|i(?:'m| am)\s+veg|veg\s+only|only\s+veg|sirf\s+veg)\b", re.I)
 _EGG_DIET_RE = re.compile(r"\b(eggetarian|eggitarian)\b", re.I)
 
-_MAX_PRICE_RE = re.compile(r"\b(?:under|below|less than|max|budget|within|upto|up to)\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})\b", re.I)
-_MAX_ETA_RE = re.compile(r"\b(?:in|within|under|arrives? in|less than)\s*(\d{1,3})\s*(?:mins?|minutes?)\b", re.I)
+_MAX_PRICE_RE = re.compile(
+    r"(?:\b(?:under|below|less than|max|budget|within|upto|up to)\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})\b|\b(\d{2,5})\s*(?:₹|rs\.?|inr)?\s*ke\s*andar\b)",
+    re.I,
+)
+_MAX_ETA_RE = re.compile(
+    r"(?:\b(?:in|within|under|arrives? in|less than)\s*(\d{1,3})\s*(?:mins?|minutes?)\b|\b(\d{1,3})\s*(?:mins?|minutes?|minute)\s*mein\b)",
+    re.I,
+)
 
-# Exact whole-message confirmation words (English + Hinglish)
+# Exact whole-message confirmation words (English + Hinglish).
+# Per 7.3: "ok" and "theek hai" are intentionally NOT treated as a yes.
 _AFFIRMATIVE_EXACT = {
     "yes",
     "y",
@@ -51,10 +65,6 @@ _AFFIRMATIVE_EXACT = {
     "order it",
     "go ahead",
     "do it",
-    "ok",
-    "okay",
-    "ok confirm",
-    "ok place it",
     "yes please",
     "yes confirm",
     "yes place it",
@@ -66,14 +76,12 @@ _AFFIRMATIVE_EXACT = {
     "haan ji",
     "ha ji",
     "ji haan",
-    "theek hai",
-    "thik hai",
     "kar do",
     "kardo",
     "order kar do",
+    "haan order kar do",
     "confirm kar do",
     "pakka",
-    "sahi hai",
     "approved",
     "approve",
 }
@@ -131,12 +139,16 @@ def extract_constraints(text: str) -> ExtractedConstraints:
     max_price: int | None = None
     mp = _MAX_PRICE_RE.search(text)
     if mp:
-        max_price = int(mp.group(1))
+        raw_p = mp.group(1) or mp.group(2)
+        if raw_p:
+            max_price = int(raw_p)
 
     max_eta: int | None = None
     me = _MAX_ETA_RE.search(text)
     if me:
-        max_eta = int(me.group(1))
+        raw_e = me.group(1) or me.group(2)
+        if raw_e:
+            max_eta = int(raw_e)
 
     return ExtractedConstraints(
         allergens=sorted(found_allergens),
@@ -206,8 +218,17 @@ _CARD_LAST4_STRICT_RE = re.compile(
 )
 
 
+_NEGATED_PLACE_RE = re.compile(
+    r"\b(don'?t|do not|dont|not yet|hold on|wait|stop|cancel|never ?mind|mat|ruko|nahi|nahin)\b",
+    re.I,
+)
+
+
 def is_place_order_intent(text: str) -> bool:
-    return bool(_PLACE_ORDER_RE.search(text.strip()))
+    stripped = text.strip()
+    if _NEGATED_PLACE_RE.search(stripped):
+        return False
+    return bool(_PLACE_ORDER_RE.search(stripped))
 
 
 def detect_payment_method(text: str) -> str | None:
@@ -228,6 +249,20 @@ def mask_upi_id(text: str) -> str | None:
     user, bank = m.group(1), m.group(2)
     masked_user = f"{user[0]}***" if len(user) > 1 else "*"
     return f"{masked_user}@{bank}"
+
+
+_CARD_NUMBER_SEQ_RE = re.compile(r"(?<!\d)(?:\d[ -]?){11,18}\d(?!\d)")
+
+
+def redact_payment_numbers(text: str) -> str:
+    """Redact 12 to 19 digit sequences (with optional spaces/hyphens) before storing or sending."""
+    def _sub(match: re.Match[str]) -> str:
+        digits = re.sub(r"\D", "", match.group(0))
+        if 12 <= len(digits) <= 19:
+            return "[REDACTED]"
+        return match.group(0)
+
+    return _CARD_NUMBER_SEQ_RE.sub(_sub, text)
 
 
 def extract_card_last4(text: str) -> str | None:

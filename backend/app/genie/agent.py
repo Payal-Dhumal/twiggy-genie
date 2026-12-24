@@ -18,17 +18,15 @@ from sqlalchemy.orm import Session
 from backend.app.clock import now_utc
 from backend.app.genie.constraints import (
     detect_payment_method,
-    extract_card_last4,
-    extract_card_last4_strict,
     extract_constraints,
     is_clear_no,
     is_clear_yes,
     is_place_order_intent,
-    mask_upi_id,
     merge_allergens,
+    redact_payment_numbers,
     strictest_diet,
 )
-from backend.app.genie.llm import LLMClient, OpenAICompatibleLLM, estimate_cost_usd
+from backend.app.genie.llm import LLMClient, LLMResponse, estimate_cost_usd, make_default_llm
 from backend.app.genie.mcp_client import MCPToolClient
 from backend.app.genie.memory import (
     format_memory_context,
@@ -44,42 +42,119 @@ _HAS_DISCOVERY_OR_ADD_RE = re.compile(
     r"\b(add|put|include|get me|i want|find|search|show|suggest|recommend|make it|change|remove|delete|replace)\b",
     re.I,
 )
-
-
-def _resolve_payment_instruction(text: str) -> tuple[str | None, str | None, str | None, str | None]:
-    """Parse payment method and safe masked detail from a user instruction.
-
-    Returns (method, next_stage, ready_summary, follow_up_prompt).
-    """
-    method = detect_payment_method(text)
-    if method == "cod":
-        return "cod", None, "Cash on Delivery", None
-    if method == "upi":
-        masked = mask_upi_id(text)
-        if masked:
-            return "upi", None, f"UPI ({masked})", None
-        return (
-            "upi",
-            "awaiting_upi",
-            None,
-            "Got it — UPI selected. Please share your UPI ID (demo format like name@upi) so I can place your order.",
-        )
-    if method == "card":
-        last4 = extract_card_last4_strict(text)
-        if last4:
-            return "card", None, f"Card •••• {last4}", None
-        return (
-            "card",
-            "awaiting_card",
-            None,
-            "Got it — Card selected. Demo mode: please share your cardholder name and the last 4 digits only (never enter a real card number, CVV, or PIN).",
-        )
-    return None, "awaiting_method", None, None
 FORBIDDEN_LLM_TOOLS = {"place_order"}
 
 
 def _sse(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+PRESENT_OPTIONS_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "present_options",
+        "description": (
+            "Display 1 to 6 dishes from earlier tool results as interactive food cards and end the turn. "
+            "Write a short one-sentence intro with NO dish names or prices."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "intro": {"type": "string", "description": "One short intro sentence with no dish names or prices."},
+                "dish_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": 6,
+                },
+            },
+            "required": ["intro", "dish_ids"],
+        },
+    },
+}
+
+
+def _extract_opens_at(open_hours: str | None) -> str:
+    if not open_hours or "-" not in open_hours:
+        return ""
+    start = open_hours.split("-", 1)[0].strip()
+    try:
+        hh, mm = map(int, start.split(":"))
+        suffix = "AM" if hh < 12 else "PM"
+        h12 = hh % 12 or 12
+        return f"{h12}:{mm:02d} {suffix}"
+    except ValueError:
+        return start
+
+
+def _index_dishes_from_tool_result(
+    tool_name: str,
+    payload: Any,
+    seen_dishes: dict[str, dict[str, Any]],
+) -> list[str]:
+    """Extract trusted card records from search_restaurants / get_menu tool results."""
+    ids_in_result: list[str] = []
+    if not isinstance(payload, dict):
+        return ids_in_result
+
+    if tool_name == "search_restaurants":
+        for rest in payload.get("restaurants") or []:
+            if not isinstance(rest, dict):
+                continue
+            rest_id = rest.get("id", "")
+            rest_name = rest.get("name", "")
+            is_open = bool(rest.get("is_open", True))
+            opens_at = _extract_opens_at(rest.get("open_hours"))
+            rating = rest.get("rating")
+            rest_eta = rest.get("eta_minutes")
+            for d in rest.get("matching_dishes") or []:
+                if not isinstance(d, dict) or not d.get("id"):
+                    continue
+                did = str(d["id"])
+                seen_dishes[did] = {
+                    "dish_id": did,
+                    "name": d.get("name", ""),
+                    "restaurant_id": rest_id,
+                    "restaurant": rest_name,
+                    "rating": rating,
+                    "price": d.get("price", 0),
+                    "eta_min": d.get("eta_minutes") if d.get("eta_minutes") is not None else rest_eta,
+                    "diet": d.get("veg_type", "veg"),
+                    "jain_friendly": bool(d.get("jain_friendly", False)),
+                    "spice": d.get("spice_level", 0),
+                    "allergens": list(d.get("allergens") or []),
+                    "open": is_open,
+                    "opens_at": opens_at,
+                }
+                ids_in_result.append(did)
+    elif tool_name == "get_menu":
+        rest_id = payload.get("restaurant_id", "")
+        rest_name = payload.get("restaurant_name", "")
+        is_open = bool(payload.get("is_open", True))
+        opens_at = _extract_opens_at(payload.get("open_hours"))
+        rating = payload.get("rating")
+        rest_eta = payload.get("eta_minutes")
+        for d in payload.get("dishes") or []:
+            if not isinstance(d, dict) or not d.get("id"):
+                continue
+            did = str(d["id"])
+            seen_dishes[did] = {
+                "dish_id": did,
+                "name": d.get("name", ""),
+                "restaurant_id": rest_id,
+                "restaurant": rest_name,
+                "rating": rating,
+                "price": d.get("price", 0),
+                "eta_min": d.get("eta_minutes") if d.get("eta_minutes") is not None else rest_eta,
+                "diet": d.get("veg_type", "veg"),
+                "jain_friendly": bool(d.get("jain_friendly", False)),
+                "spice": d.get("spice_level", 0),
+                "allergens": list(d.get("allergens") or []),
+                "open": is_open,
+                "opens_at": opens_at,
+            }
+            ids_in_result.append(did)
+    return ids_in_result
 
 
 def _mcp_tools_to_openai_schema(mcp_tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -99,6 +174,7 @@ def _mcp_tools_to_openai_schema(mcp_tools: list[dict[str, Any]]) -> list[dict[st
                 },
             }
         )
+    schemas.append(PRESENT_OPTIONS_SCHEMA)
     return schemas
 
 
@@ -172,6 +248,9 @@ async def run_genie_turn(
     if conv.title == "New order chat" and message.strip():
         conv.title = message.strip()[:60]
 
+    # Redact 12-19 digit payment sequences BEFORE storing or sending to LLM (3.4)
+    message = redact_payment_numbers(message)
+
     # Store user message
     user_msg = GenieMessage(
         conversation_id=conv.id,
@@ -188,18 +267,25 @@ async def run_genie_turn(
     total_input_tokens = 0
     total_output_tokens = 0
     tool_call_count = 0
+    emitted_cards: list[dict[str, Any]] = []
+    llm_total_ms = 0
+    tool_total_ms = 0
 
     def _finish_assistant(reply_text: str) -> str:
         latency_ms = int((time.monotonic() - t_start) * 1000)
         cost_usd = estimate_cost_usd(total_input_tokens, total_output_tokens)
-        meta = {
+        meta: dict[str, Any] = {
             "conversation_id": conv.id,
             "tool_calls": tool_call_count,
             "input_tokens": total_input_tokens,
             "output_tokens": total_output_tokens,
             "cost_usd": cost_usd,
             "latency_ms": latency_ms,
+            "llm_ms": llm_total_ms,
+            "tool_ms": tool_total_ms,
         }
+        if emitted_cards:
+            meta["cards"] = emitted_cards
         asst_msg = GenieMessage(
             conversation_id=conv.id,
             role="assistant",
@@ -320,66 +406,24 @@ async def run_genie_turn(
         yield _finish_assistant(reply)
         return
 
-    # 2a. Conversational payment details step (fast-path: 0 LLM calls)
-    if conv.pending_confirmation_id and conv.payment_stage == "awaiting_upi":
-        masked = mask_upi_id(message)
-        if not masked:
-            reply = "Please enter a valid demo UPI ID (for example: name@upi), or say cancel."
-            yield _sse("token", {"text": reply})
-            yield _finish_assistant(reply)
-            return
-        conv.payment_summary = f"UPI ({masked})"
-        db.commit()
-        async for ev in _place_pending_order(conv.payment_summary):
+    # 2a. If a preview from an EARLIER turn is pending and the WHOLE message is a clear yes (or Confirm button clicked)
+    if conv.pending_confirmation_id and (confirm_button or is_clear_yes(message)):
+        async for ev in _place_pending_order():
             yield ev
         return
 
-    if conv.pending_confirmation_id and conv.payment_stage == "awaiting_card":
-        last4 = extract_card_last4(message)
-        if not last4:
-            reply = "Demo mode — please share your name and the last 4 digits of your card (never enter a real card number, CVV, or PIN)."
-            yield _sse("token", {"text": reply})
-            yield _finish_assistant(reply)
-            return
-        conv.payment_summary = f"Card •••• {last4}"
-        db.commit()
-        async for ev in _place_pending_order(conv.payment_summary):
-            yield ev
-        return
-
-    if conv.pending_confirmation_id and conv.payment_stage == "awaiting_method":
-        method = detect_payment_method(message)
-        if method == "cod":
-            conv.payment_method = "cod"
-            conv.payment_summary = "Cash on Delivery"
-            db.commit()
-            async for ev in _place_pending_order("Cash on Delivery"):
-                yield ev
-            return
-        if method == "upi":
-            conv.payment_method = "upi"
-            conv.payment_stage = "awaiting_upi"
-            db.commit()
-            reply = "Got it — UPI selected. Please share your UPI ID (demo format like name@upi) so I can place your order."
-            yield _sse("token", {"text": reply})
-            yield _finish_assistant(reply)
-            return
-        if method == "card":
-            conv.payment_method = "card"
-            conv.payment_stage = "awaiting_card"
-            db.commit()
-            reply = "Got it — Card selected. Demo mode: please share your cardholder name and the last 4 digits only (never enter a real card number, CVV, or PIN)."
-            yield _sse("token", {"text": reply})
-            yield _finish_assistant(reply)
-            return
-
-    async def _preview_and_auto_place_or_ask(
+    async def _preview_only_and_ask_confirm(
         *,
         use_existing_pending: bool = False,
-        prefix_text: str | None = None,
     ) -> AsyncIterator[str]:
         nonlocal tool_call_count
-        method, next_stage, ready_summary, follow_up = _resolve_payment_instruction(message)
+        method = detect_payment_method(message) or conv.payment_method or "cod"
+        payment_labels = {
+            "cod": "Cash on Delivery",
+            "upi": "UPI",
+            "card": "Card",
+        }
+        pay_label = payment_labels.get(method, "Cash on Delivery")
 
         if not (use_existing_pending and conv.pending_confirmation_id):
             tool_call_count += 1
@@ -394,52 +438,38 @@ async def run_genie_turn(
                 yield _sse("token", {"text": reply})
                 yield _finish_assistant(reply)
                 return
-            prev_data = prev_res["data"]
+            prev_data = dict(prev_res["data"])
+            prev_data["payment_method"] = method
             conv.pending_confirmation_id = prev_data["confirmation_id"]
             conv.pending_total = int(prev_data["total"])
             conv.pending_needs_high_value_ack = bool(prev_data.get("needs_high_value_ack", False))
             conv.pending_high_value_confirmed_once = False
+            conv.payment_method = method
+            conv.payment_summary = pay_label
+            conv.payment_stage = None
             db.commit()
             yield _sse("preview", prev_data)
             summary_intro = (
                 f"Ready to place your order from {prev_data['restaurant_name']} for ₹{prev_data['total']} "
-                f"(ETA {prev_data['eta_minutes']} min). "
+                f"(ETA {prev_data['eta_minutes']} min) with {pay_label} selected. "
             )
         else:
-            summary_intro = f"Your order for ₹{conv.pending_total} is ready to place. "
-
-        if ready_summary:
             conv.payment_method = method
-            conv.payment_summary = ready_summary
+            conv.payment_summary = pay_label
             conv.payment_stage = None
             db.commit()
-            async for ev in _place_pending_order(ready_summary):
-                yield ev
-            return
-
-        conv.payment_method = method
-        conv.payment_stage = next_stage
-        db.commit()
-        lead = f"{prefix_text} " if prefix_text else ""
-        if follow_up:
-            reply = f"{lead}{summary_intro}{follow_up}"
-        else:
-            reply = (
-                f"{lead}{summary_intro}"
-                "Which payment method would you like: **UPI**, **Card**, or **Cash on Delivery**?"
+            summary_intro = (
+                f"Your order for ₹{conv.pending_total} is ready with {pay_label} selected. "
             )
+
+        reply = f"{summary_intro}Reply yes or tap Confirm."
         yield _sse("token", {"text": reply})
         yield _finish_assistant(reply)
 
-    # 2b. Direct "place my order" / "checkout" / "order it with COD" fast-path (0 LLM calls)
+    # 2b. Direct "place my order" / "checkout" / "order it with COD" fast-path:
+    # NEVER auto-places in the same turn. Always creates a preview and asks for confirmation.
     if not confirm_button and is_place_order_intent(message) and not _HAS_DISCOVERY_OR_ADD_RE.search(message):
-        async for ev in _preview_and_auto_place_or_ask(use_existing_pending=True):
-            yield ev
-        return
-
-    # 2c. If a preview is pending and the WHOLE message is a clear yes (or Confirm button clicked)
-    if conv.pending_confirmation_id and (confirm_button or is_clear_yes(message)):
-        async for ev in _place_pending_order():
+        async for ev in _preview_only_and_ask_confirm(use_existing_pending=False):
             yield ev
         return
 
@@ -473,20 +503,48 @@ async def run_genie_turn(
     for m in recent_msgs:
         llm_messages.append({"role": m.role, "content": m.content})
 
-    llm = llm_client or OpenAICompatibleLLM()
+    # Seed trusted dish cache from earlier tool results in this conversation
+    seen_dishes: dict[str, dict[str, Any]] = {}
+    for prev_m in conv.messages:
+        for tr in prev_m.tool_trace_json or []:
+            if isinstance(tr, dict) and tr.get("ok") and tr.get("name") in ("search_restaurants", "get_menu"):
+                _index_dishes_from_tool_result(str(tr["name"]), tr.get("result"), seen_dishes)
+    last_search_dish_ids: list[str] = []
+    present_options_called = False
+
+    llm = llm_client or make_default_llm()
     preview_shown_this_turn = False
     added_to_cart_this_turn = False
     final_text = ""
+    streamed_any_text = False
 
     # 4. Hand-written tool-calling loop (max 8 tool calls)
     for _step in range(MAX_TOOL_CALLS + 1):
+        t_llm = time.monotonic()
         try:
-            resp = await llm.complete(llm_messages, openai_tools)
+            resp: LLMResponse | None = None
+            stream_fn = getattr(llm, "stream_complete", None)
+            if callable(stream_fn):
+                step_streamed = False
+                async for item in stream_fn(llm_messages, openai_tools):
+                    if isinstance(item, str):
+                        step_streamed = True
+                        streamed_any_text = True
+                        yield _sse("token", {"text": item})
+                    else:
+                        resp = item
+                if resp is None:
+                    resp = LLMResponse(content="")
+                if step_streamed and resp.tool_calls:
+                    streamed_any_text = False
+            else:
+                resp = await llm.complete(llm_messages, openai_tools)
         except Exception as exc:
             err_msg = f"LLM request failed: {exc}"
             yield _sse("error", {"code": "LLM_ERROR", "message": err_msg})
             yield _finish_assistant("Sorry, I ran into an issue reaching the AI model. Please try again.")
             return
+        llm_total_ms += int((time.monotonic() - t_llm) * 1000)
         total_input_tokens += resp.input_tokens
         total_output_tokens += resp.output_tokens
 
@@ -537,6 +595,28 @@ async def run_genie_turn(
                 )
                 continue
 
+            # Genie-only tool: present_options (NO MCP call, NO further LLM call, trusted IDs only)
+            if tc.name == "present_options":
+                intro = str(tc.arguments.get("intro") or "Here are some options for you:").strip()
+                raw_ids = tc.arguments.get("dish_ids") or []
+                if isinstance(raw_ids, str):
+                    raw_ids = [raw_ids]
+                valid_cards: list[dict[str, Any]] = []
+                used_ids: set[str] = set()
+                for rid in raw_ids:
+                    sid = str(rid)
+                    if sid in seen_dishes and sid not in used_ids:
+                        valid_cards.append(seen_dishes[sid])
+                        used_ids.add(sid)
+                    if len(valid_cards) >= 6:
+                        break
+                emitted_cards = valid_cards
+                present_options_called = True
+                if valid_cards:
+                    yield _sse("cards", {"type": "cards", "items": valid_cards})
+                final_text = intro
+                break
+
             safe_args = _inject_constraints(
                 tc.name,
                 tc.arguments,
@@ -544,11 +624,19 @@ async def run_genie_turn(
                 session_diet=session_diet,
             )
             tool_call_count += 1
+            t_tool = time.monotonic()
             yield _sse("tool_start", {"name": tc.name, "arguments": safe_args})
             res = await mcp_client.call_tool(tc.name, safe_args)
+            dur_ms = int((time.monotonic() - t_tool) * 1000)
+            tool_total_ms += dur_ms
             payload = res.get("data") if res["ok"] else res.get("error")
-            tool_trace.append({"name": tc.name, "arguments": safe_args, "ok": res["ok"], "result": payload})
-            yield _sse("tool_result", {"name": tc.name, "ok": res["ok"], "result": payload})
+            tool_trace.append({"name": tc.name, "arguments": safe_args, "ok": res["ok"], "duration_ms": dur_ms, "result": payload})
+            yield _sse("tool_result", {"name": tc.name, "ok": res["ok"], "duration_ms": dur_ms, "result": payload})
+
+            if res["ok"] and tc.name in ("search_restaurants", "get_menu"):
+                found_ids = _index_dishes_from_tool_result(tc.name, payload, seen_dishes)
+                if found_ids:
+                    last_search_dish_ids = found_ids
 
             if res["ok"] and tc.name in ("add_to_cart", "view_cart"):
                 yield _sse("cart", res["data"])
@@ -576,10 +664,18 @@ async def run_genie_turn(
             continue
         break
 
+    # Fallback: if model replied in plain text after a search without calling present_options,
+    # emit cards for the top results of the last search (never parsing reply text).
+    if not present_options_called and last_search_dish_ids and not emitted_cards and not preview_shown_this_turn:
+        fallback_cards = [seen_dishes[did] for did in last_search_dish_ids[:6] if did in seen_dishes]
+        if fallback_cards:
+            emitted_cards = fallback_cards
+            yield _sse("cards", {"type": "cards", "items": fallback_cards})
+
     # If the user asked to add + place in one instruction (e.g. "add masala dosa and place my order with COD"),
-    # let Genie's code preview & auto-place once add_to_cart succeeded (LLM never gets place_order).
+    # NEVER auto-place in the same turn. Preview only and ask for explicit confirmation.
     if is_place_order_intent(message) and added_to_cart_this_turn:
-        async for ev in _preview_and_auto_place_or_ask(use_existing_pending=bool(conv.pending_confirmation_id)):
+        async for ev in _preview_only_and_ask_confirm(use_existing_pending=bool(conv.pending_confirmation_id)):
             yield ev
         return
 
@@ -589,5 +685,6 @@ async def run_genie_turn(
         else:
             final_text = "I'm ready to help you order. What would you like to eat?"
 
-    yield _sse("token", {"text": final_text})
+    if not streamed_any_text:
+        yield _sse("token", {"text": final_text})
     yield _finish_assistant(final_text)

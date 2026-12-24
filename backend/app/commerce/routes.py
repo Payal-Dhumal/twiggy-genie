@@ -106,6 +106,24 @@ def empty_cart(user: User = Depends(get_current_user), db: Session = Depends(get
     return _handle(lambda: service.clear_cart(db, user))
 
 
+@router.post("/cart/constraints", response_model=CartOut)
+def apply_cart_constraints(
+    payload: dict,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    allergens = payload.get("exclude_allergens") or []
+    diet = payload.get("diet_override")
+    return _handle(
+        lambda: service.tighten_cart_constraints(
+            db,
+            user,
+            exclude_allergens=allergens if isinstance(allergens, list) else [],
+            diet_override=str(diet) if diet else None,
+        )
+    )
+
+
 @router.post("/orders/preview", response_model=PreviewOrderOutput)
 def create_order_preview(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return _handle(lambda: service.preview_order(db, user))
@@ -125,6 +143,72 @@ def get_orders(user: User = Depends(get_current_user), db: Session = Depends(get
     return _handle(lambda: service.list_orders(db, user))
 
 
+@router.get("/orders/usual")
+def get_usual(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return _handle(lambda: service.get_usual_order(db, user))
+
+
+@router.get("/orders/stream")
+async def orders_stream(user: User = Depends(get_current_user)):
+    """Bug 4: Push live status updates for all active orders over SSE (no polling).
+
+    Opens a short DB session per tick, closes it BEFORE sleeping, sends heartbeats
+    every 15s, and emits `idle` once no orders are active so clients call EventSource.close().
+    """
+    from backend.app.db import SessionLocal
+
+    user_id = user.id
+
+    async def event_stream():
+        last_statuses: dict[str, str] = {}
+        seen_ids: set[str] = set()
+        ticks_since_event = 0
+        for _ in range(360):
+            with SessionLocal() as s:
+                u = s.get(User, user_id)
+                if u is None:
+                    yield "event: idle\ndata: {}\n\n"
+                    return
+                orders = service.list_orders(s, u, limit=15)
+                payloads = [o.model_dump() for o in orders]
+
+            active_count = 0
+            emitted = False
+            for data in payloads:
+                oid = data["order_id"]
+                status = data["status"]
+                is_terminal = status in ("DELIVERED", "CANCELLED")
+                if not is_terminal:
+                    active_count += 1
+                    seen_ids.add(oid)
+                if (oid in seen_ids or not is_terminal) and last_statuses.get(oid) != status:
+                    yield f"event: order_status\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+                    last_statuses[oid] = status
+                    emitted = True
+                    ticks_since_event = 0
+
+            if active_count == 0:
+                yield "event: idle\ndata: {}\n\n"
+                return
+
+            if not emitted:
+                ticks_since_event += 1
+                if ticks_since_event >= 3:
+                    yield ": heartbeat\n\n"
+                    ticks_since_event = 0
+
+            await asyncio.sleep(2.0)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @router.get("/orders/{order_id}", response_model=TrackOrderOutput)
 def get_order(order_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return _handle(lambda: service.track_order(db, user, order_id))
@@ -137,14 +221,21 @@ def cancel_order(order_id: str, user: User = Depends(get_current_user), db: Sess
 
 @router.get("/orders/{order_id}/events")
 async def order_events(order_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    # Validate ownership immediately
+    from backend.app.db import SessionLocal
+
+    # Validate ownership immediately, then use short sessions per tick (never hold across sleep)
     _handle(lambda: service.track_order(db, user, order_id))
+    user_id = user.id
 
     async def event_stream():
         last_status = None
         for _ in range(120):
             try:
-                out = service.track_order(db, user, order_id)
+                with SessionLocal() as s:
+                    u = s.get(User, user_id)
+                    if u is None:
+                        return
+                    out = service.track_order(s, u, order_id)
             except errors.CommerceError as exc:
                 yield f"event: error\ndata: {json.dumps(exc.to_dict())}\n\n"
                 return
@@ -155,4 +246,8 @@ async def order_events(order_id: str, user: User = Depends(get_current_user), db
                 return
             await asyncio.sleep(2.0)
 
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

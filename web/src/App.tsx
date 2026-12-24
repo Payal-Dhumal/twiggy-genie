@@ -3,6 +3,7 @@ import { LogOut, MessageSquare, User as UserIcon, Utensils } from "lucide-react"
 import { api } from "./api";
 import { AuthView } from "./components/AuthView";
 import { ChatView } from "./components/ChatView";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ProfileView } from "./components/ProfileView";
 import type { Profile } from "./types";
 
@@ -37,21 +38,21 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50">
+    <div className="h-screen overflow-hidden flex flex-col bg-slate-50">
       <header className="h-14 bg-white border-b border-slate-200 px-4 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-lg bg-twiggy-500 text-white flex items-center justify-center">
+          <div className="w-8 h-8 rounded-lg bg-[#c2410c] text-white flex items-center justify-center">
             <Utensils className="w-4 h-4" />
           </div>
           <span className="font-bold text-slate-900">Twiggy Genie</span>
         </div>
 
-        <nav className="flex items-center gap-1">
+        <nav className="flex items-center gap-1" aria-label="Main navigation">
           <button
             type="button"
             onClick={() => setTab("chat")}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition ${
-              tab === "chat" ? "bg-orange-50 text-twiggy-700" : "text-slate-600 hover:bg-slate-100"
+            className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition focus:outline-none focus:ring-2 focus:ring-orange-500 ${
+              tab === "chat" ? "bg-orange-50 text-[#c2410c]" : "text-slate-600 hover:bg-slate-100"
             }`}
           >
             <MessageSquare className="w-3.5 h-3.5" />
@@ -60,8 +61,8 @@ export default function App() {
           <button
             type="button"
             onClick={() => setTab("profile")}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition ${
-              tab === "profile" ? "bg-orange-50 text-twiggy-700" : "text-slate-600 hover:bg-slate-100"
+            className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition focus:outline-none focus:ring-2 focus:ring-orange-500 ${
+              tab === "profile" ? "bg-orange-50 text-[#c2410c]" : "text-slate-600 hover:bg-slate-100"
             }`}
           >
             <UserIcon className="w-3.5 h-3.5" />
@@ -70,7 +71,8 @@ export default function App() {
           <button
             type="button"
             onClick={logout}
-            className="ml-2 p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+            aria-label="Log out"
+            className="ml-2 p-2 rounded-lg text-slate-500 hover:text-slate-800 hover:bg-slate-100 focus:outline-none focus:ring-2 focus:ring-orange-500"
             title="Log out"
           >
             <LogOut className="w-4 h-4" />
@@ -78,12 +80,14 @@ export default function App() {
         </nav>
       </header>
 
-      <main className="flex-1 min-h-0">
-        {tab === "chat" ? (
-          <ChatView profile={profile} />
-        ) : (
-          <ProfileView profile={profile} onUpdated={(p) => setProfile(p)} />
-        )}
+      <main className="flex-1 min-h-0 overflow-hidden">
+        <ErrorBoundary>
+          {tab === "chat" ? (
+            <ChatView profile={profile} />
+          ) : (
+            <ProfileView profile={profile} onUpdated={(p) => setProfile(p)} />
+          )}
+        </ErrorBoundary>
       </main>
     </div>
   );

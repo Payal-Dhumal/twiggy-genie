@@ -1,4 +1,4 @@
-import type { Cart, Order, PreviewOrder, Profile, TokenInfo, ToolTraceItem } from "./types";
+import type { Cart, FoodCardItem, Order, PreviewOrder, Profile, TokenInfo, ToolTraceItem } from "./types";
 
 export class ApiError extends Error {
   code?: string;
@@ -117,11 +117,36 @@ export interface StreamCallbacks {
   onToken: (text: string) => void;
   onToolStart: (item: ToolTraceItem) => void;
   onToolResult: (item: ToolTraceItem) => void;
+  onCards?: (items: FoodCardItem[]) => void;
   onCart: (cart: Cart) => void;
   onPreview: (preview: unknown) => void;
   onOrderStatus: (order: Order) => void;
   onError: (message: string) => void;
   onDone: (meta: Record<string, unknown>) => void;
+}
+
+export function subscribeOrdersStream(handlers: {
+  onOrderStatus: (order: Order) => void;
+  onIdle?: () => void;
+  onError?: () => void;
+}): () => void {
+  const es = new EventSource("/api/orders/stream", { withCredentials: true });
+  es.addEventListener("order_status", (ev) => {
+    try {
+      const data = JSON.parse((ev as MessageEvent).data) as Order;
+      handlers.onOrderStatus(data);
+    } catch {
+      // ignore malformed event
+    }
+  });
+  es.addEventListener("idle", () => {
+    es.close();
+    handlers.onIdle?.();
+  });
+  es.onerror = () => {
+    handlers.onError?.();
+  };
+  return () => es.close();
 }
 
 export async function streamChat(
@@ -191,6 +216,9 @@ export async function streamChat(
           break;
         case "tool_result":
           callbacks.onToolResult(payload);
+          break;
+        case "cards":
+          callbacks.onCards?.(Array.isArray(payload.items) ? payload.items : []);
           break;
         case "cart":
           callbacks.onCart(payload);

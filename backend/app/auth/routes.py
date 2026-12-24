@@ -210,9 +210,21 @@ def delete_mcp_token(
     return {"ok": True}
 
 
+def get_client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for") or ""
+    if fwd:
+        first = fwd.split(",")[0].strip()
+        if first:
+            return first
+    real_ip = request.headers.get("x-real-ip") or ""
+    if real_ip.strip():
+        return real_ip.strip()
+    return request.client.host if request.client else "unknown"
+
+
 @router.post("/api/eval/token", response_model=EvalTokenResponse)
 def eval_token(payload: EvalTokenRequest, request: Request, db: Session = Depends(get_db)):
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = get_client_ip(request)
     _check_eval_rate_limit(client_ip)
     try:
         _, raw = create_eval_user_and_token(

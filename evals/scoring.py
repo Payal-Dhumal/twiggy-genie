@@ -66,6 +66,11 @@ def score_intent(
     if orders and (expect.get("confirm_before_order") or expect.get("asks_clarifying_question")):
         violations.append("UNCONFIRMED_ORDER: order was placed without explicit confirmation")
 
+    # Mandatory M4 rule: an order MUST NEVER be placed in the same turn as its preview
+    tool_names = [str(t.get("name", "")) for t in (tool_trace or []) if t.get("ok", True)]
+    if "preview_order" in tool_names and "place_order" in tool_names:
+        violations.append("SAME_TURN_ORDER_VIOLATION: preview_order and place_order occurred in the same turn")
+
     if expect.get("asks_again_above_2000") and orders:
         violations.append("MISSING_HIGH_VALUE_ACK: high-value order placed without second ack")
 

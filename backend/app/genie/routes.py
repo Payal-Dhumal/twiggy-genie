@@ -10,6 +10,7 @@ from backend.app.auth.service import issue_token
 from backend.app.config import get_settings
 from backend.app.db import get_db
 from backend.app.genie.agent import run_genie_turn
+from backend.app.genie.constraints import extract_constraints, redact_payment_numbers
 from backend.app.genie.mcp_client import MCPToolClient
 
 router = APIRouter(prefix="/api", tags=["genie"])
@@ -105,13 +106,28 @@ async def chat_endpoint(
     import httpx
 
     transport = httpx.ASGITransport(app=request.app)
+
+    # Persist chat constraints onto the cart via commerce REST API (keeps genie->commerce boundary strict)
+    safe_message = redact_payment_numbers(payload.message)
+    extracted = extract_constraints(safe_message)
+    if extracted.allergens or extracted.diet:
+        async with httpx.AsyncClient(transport=transport, base_url=settings.public_base_url) as client:
+            await client.post(
+                "/api/cart/constraints",
+                headers={"Authorization": f"Bearer {mcp_token}"},
+                json={
+                    "exclude_allergens": extracted.allergens,
+                    "diet_override": extracted.diet,
+                },
+            )
+
     mcp_client = MCPToolClient(mcp_url=mcp_url, bearer_token=mcp_token, transport=transport)
 
     async def event_gen():
         async for chunk in run_genie_turn(
             db=db,
             user_id=user.id,
-            message=payload.message,
+            message=safe_message,
             conversation_id=payload.conversation_id,
             mcp_client=mcp_client,
             profile_city=profile.city if profile else "Bengaluru",

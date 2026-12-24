@@ -58,6 +58,23 @@ export interface PreviewOrder {
   effective_diet: string;
   effective_allergens: string[];
   warnings: string[];
+  payment_method?: "cod" | "upi" | "card" | string;
+}
+
+export interface FoodCardItem {
+  dish_id: string;
+  name: string;
+  restaurant_id: string;
+  restaurant: string;
+  rating?: number | null;
+  price: number;
+  eta_min?: number | null;
+  diet: string;
+  jain_friendly?: boolean;
+  spice: number;
+  allergens: string[];
+  open: boolean;
+  opens_at?: string;
 }
 
 export interface TimelineEntry {
@@ -92,6 +109,7 @@ export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
+  cards?: FoodCardItem[];
   tool_trace?: ToolTraceItem[];
   meta?: {
     tool_calls?: number;
@@ -99,5 +117,8 @@ export interface ChatMessage {
     output_tokens?: number;
     cost_usd?: number;
     latency_ms?: number;
+    llm_ms?: number;
+    tool_ms?: number;
+    cards?: FoodCardItem[];
   };
 }

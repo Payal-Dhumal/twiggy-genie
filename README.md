@@ -108,5 +108,8 @@ python -m evals.run --base-url http://localhost:8000
 
 ## Known Limits
 
+- **Opening hours (IST):** Restaurant opening hours are strictly enforced in `Asia/Kolkata` (IST). Demo during open hours (typically `10:00–23:00 IST`) to add/place orders; closed restaurants remain visible with an `Opens <time>` badge.
 - **External MCP clients:** A malicious or compromised external MCP client's LLM could call `preview_order` and then `place_order` without asking its human. The server mitigates this with two-step confirmation IDs, `acknowledged_total` above ₹2,000, and destructive-tool annotations, but cannot cryptographically prove human consent on an external client.
-- **Live LLM evals:** Set `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL` in `.env` and run `python -m evals.run` to populate live model metrics in `evals/results.md`.
+- **Voice & STT:** Set `VOICE_ENABLED=false` on memory-constrained deployments to skip loading local TTS models. If a hosted `STT_PROVIDER` is configured, voice audio is sent to that third party.
+- **Remote MCP Smoke Test:** Run `python scripts/smoke_remote.py --base-url https://APP_HOST` to verify eval token, all 8 MCP tool names, search, add, preview, place, track, and cancel over real HTTP.
+- **Live LLM evals:** Set `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL` in `.env` and run `python -m evals.run` to populate live model metrics in `evals/results.md`. For automated CI/E2E tests without a live key, set `LLM_PROVIDER=fake`.

@@ -4,7 +4,7 @@ import uuid
 from collections.abc import Iterable
 from datetime import timedelta
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from backend.app.clock import ensure_utc, now_utc
@@ -230,16 +230,13 @@ def search_restaurants(db: Session, user: User, params: SearchRestaurantsInput) 
     query_text = (params.query or "").strip().lower()
     query_tokens = [tok for tok in query_text.split() if len(tok) > 1]
 
-    # Exclude Desserts automatically for savory/meal queries unless user explicitly asks for sweets/desserts
-    meal_words = {"dinner", "lunch", "breakfast", "meal", "meals", "light", "savory", "savoury", "spicy"}
-    dessert_words = {"sweet", "sweets", "dessert", "desserts", "cake", "rasmalai", "custard", "gulab", "jamun", "halwa", "ice cream", "kheer", "pastry", "brownie"}
-    is_meal_query = bool(set(query_tokens) & meal_words) and not bool(set(query_tokens) & dessert_words)
+    # 3.3: Keep light-meal / meal intent as a SOFT ranking preference, never a hard filter.
+    # Explicit user requests (like "a spicy light dinner") always win.
     is_light_query = "light" in query_tokens
-    if params.cuisine is None and is_meal_query:
-        restaurants = [r for r in restaurants if r.cuisine.lower() != "desserts"]
-
-    # When query is generic meal intent (e.g. "light dinner"), don't require dish names to contain the word "dinner"
-    generic_meal_tokens = {"light", "dinner", "lunch", "breakfast", "meal", "meals", "something", "good", "nice", "healthy"}
+    generic_meal_tokens = {
+        "a", "an", "the", "for", "with", "light", "dinner", "lunch", "breakfast",
+        "meal", "meals", "something", "good", "nice", "healthy", "spicy", "mild",
+    }
     effective_query_tokens = [tok for tok in query_tokens if tok not in generic_meal_tokens]
     is_generic_meal_only = bool(query_tokens) and not effective_query_tokens
 
@@ -267,8 +264,6 @@ def search_restaurants(db: Session, user: User, params: SearchRestaurantsInput) 
                 continue
             if params.min_spice is not None and dish.spice_level < params.min_spice:
                 continue
-            if is_light_query and params.max_spice is None and dish.spice_level > 2:
-                continue
             dish_eta = compute_eta_minutes(dish.prep_minutes, rest.lat, rest.lng, user_lat, user_lng)
             if params.max_eta_minutes is not None and dish_eta > params.max_eta_minutes:
                 continue
@@ -287,7 +282,16 @@ def search_restaurants(db: Session, user: User, params: SearchRestaurantsInput) 
                 else:
                     continue
             else:
-                score = 2 if (is_light_query and rest.cuisine.lower() in ("healthy", "south indian", "north indian")) else 1
+                if is_light_query:
+                    # Soft boost for savory healthy/light cuisines & lower spice, without excluding anything
+                    if rest.cuisine.lower() == "desserts":
+                        score = 0
+                    elif rest.cuisine.lower() in ("healthy", "south indian", "north indian"):
+                        score = 3 if dish.spice_level <= 2 else 2
+                    else:
+                        score = 2 if dish.spice_level <= 2 else 1
+                else:
+                    score = 1
             matching_dishes.append((score, dish, dish_eta))
 
         if not matching_dishes:
@@ -580,6 +584,28 @@ def clear_cart(db: Session, user: User) -> CartOut:
     return _build_cart_out(db, user, profile, cart)
 
 
+def tighten_cart_constraints(
+    db: Session,
+    user: User,
+    *,
+    exclude_allergens: Iterable[str] | None = None,
+    diet_override: str | None = None,
+) -> CartOut:
+    """Monotonically tighten session constraints persisted on the user's cart (3.1)."""
+    profile = get_or_create_profile(db, user)
+    cart = get_or_create_cart(db, user.id)
+    if exclude_allergens:
+        cart.extra_excluded_allergens_json = policy.normalize_allergens(
+            list(cart.extra_excluded_allergens_json or []) + list(exclude_allergens)
+        )
+    if diet_override:
+        cart.diet_override = policy.strictest_diet(cart.diet_override, diet_override)
+    cart.updated_at = now_utc()
+    db.commit()
+    db.refresh(cart)
+    return _build_cart_out(db, user, profile, cart)
+
+
 def preview_order(db: Session, user: User) -> PreviewOrderOutput:
     profile = get_or_create_profile(db, user)
     cart = get_or_create_cart(db, user.id)
@@ -648,130 +674,155 @@ def preview_order(db: Session, user: User) -> PreviewOrderOutput:
 
 
 def place_order(db: Session, user: User, params: PlaceOrderInput) -> PlaceOrderOutput:
-    """Atomic transaction enforcing every placement invariant."""
+    """Atomic transaction enforcing every placement invariant (including SQLite concurrency)."""
     current_dt = now_utc()
 
-    # 1. Lock confirmation row (SQLAlchemy translates with_for_update to FOR UPDATE on Postgres)
-    conf = db.execute(
-        select(Confirmation).where(Confirmation.id == params.confirmation_id).with_for_update()
-    ).scalar_one_or_none()
-    if conf is None or conf.user_id != user.id:
-        raise errors.CommerceError(
-            errors.CONFIRMATION_INVALID,
-            "Invalid confirmation ID.",
-            status_code=400,
+    # 1. Atomically consume the confirmation ID with a single conditional UPDATE.
+    #    SQLite ignores SELECT ... FOR UPDATE, so this guarantees at most one winner.
+    res = db.execute(
+        update(Confirmation)
+        .where(
+            Confirmation.id == params.confirmation_id,
+            Confirmation.user_id == user.id,
+            Confirmation.used_at.is_(None),
+            Confirmation.expires_at > current_dt,
         )
-    if conf.used_at is not None:
-        raise errors.CommerceError(
-            errors.CONFIRMATION_INVALID,
-            "This confirmation ID has already been used.",
-            status_code=400,
-        )
-    if ensure_utc(conf.expires_at) < current_dt:
-        raise errors.CommerceError(
-            errors.CONFIRMATION_EXPIRED,
-            "This confirmation ID has expired. Please preview the order again.",
-            status_code=400,
-        )
-
-    # 2. Check cart version matches
-    profile = get_or_create_profile(db, user)
-    cart = get_or_create_cart(db, user.id)
-    if not cart.items or not cart.restaurant_id:
-        raise errors.CommerceError(errors.CART_CHANGED, "Cart is empty or changed since preview.", status_code=409)
-    if cart.version != conf.cart_version:
-        raise errors.CommerceError(
-            errors.CART_CHANGED,
-            "Cart was modified after preview. Please preview the order again.",
-            status_code=409,
-        )
-
-    # 3. Re-check restaurant, availability, policy, and prices
-    rest = db.get(Restaurant, cart.restaurant_id)
-    if rest is None:
-        raise errors.CommerceError(errors.NOT_FOUND, "Restaurant not found.", status_code=404)
-    if policy.normalize_city(rest.city) != policy.normalize_city(profile.city):
-        raise errors.CommerceError(errors.OUT_OF_CITY, "Restaurant is outside your delivery city.", status_code=400)
-    if not is_open_at(rest.open_hours, rest.is_open, current_dt):
-        raise errors.CommerceError(
-            errors.RESTAURANT_CLOSED,
-            f"Restaurant {policy.sanitize_name(rest.name)} is currently closed.",
-            status_code=400,
-        )
-
-    eff_diet, eff_allergens = effective_constraints(profile, cart)
-    recomputed_total = 0
-    max_prep = 0
-    order_items_data: list[dict] = []
-    for ci in cart.items:
-        dish = db.get(Dish, ci.dish_id)
-        if dish is None or not dish.is_available:
-            raise errors.CommerceError(errors.NOT_FOUND, f"Dish {ci.dish_id} is no longer available.", status_code=400)
-        pol = policy.check_dish(dish, eff_diet, eff_allergens)
-        if not pol.ok:
-            raise errors.CommerceError(pol.code or errors.DIET_CONFLICT, pol.reason or "Policy violation.", status_code=400)
-        line_total = int(dish.price) * int(ci.quantity)
-        recomputed_total += line_total
-        max_prep = max(max_prep, int(dish.prep_minutes))
-        order_items_data.append(
-            {
-                "dish_id": dish.id,
-                "dish_name": policy.sanitize_name(dish.name, 120),
-                "unit_price": int(dish.price),
-                "quantity": int(ci.quantity),
-                "prep_minutes": int(dish.prep_minutes),
-                "veg_type": dish.veg_type,
-                "jain_friendly": bool(dish.jain_friendly),
-                "allergens_json": policy.normalize_allergens(dish.allergens_json or []),
-            }
-        )
-
-    if recomputed_total != conf.total:
-        raise errors.CommerceError(
-            errors.CART_CHANGED,
-            f"Order total changed from ₹{conf.total} to ₹{recomputed_total}. Please preview again.",
-            status_code=409,
-        )
-
-    # 4. High-value acknowledgement check (strictly > 2000)
-    if recomputed_total > HIGH_VALUE_THRESHOLD:
-        if params.acknowledged_total != recomputed_total:
+        .values(used_at=current_dt)
+    )
+    if res.rowcount != 1:
+        db.rollback()
+        existing = db.execute(
+            select(Confirmation).where(Confirmation.id == params.confirmation_id)
+        ).scalar_one_or_none()
+        if existing is None or existing.user_id != user.id:
             raise errors.CommerceError(
-                errors.HIGH_VALUE_ACK_REQUIRED,
-                f"Orders above ₹{HIGH_VALUE_THRESHOLD} require acknowledged_total={recomputed_total}.",
+                errors.CONFIRMATION_INVALID,
+                "Invalid confirmation ID.",
                 status_code=400,
-                details={"required_acknowledged_total": recomputed_total},
+            )
+        if existing.used_at is not None:
+            raise errors.CommerceError(
+                errors.CONFIRMATION_INVALID,
+                "This confirmation ID has already been used.",
+                status_code=400,
+            )
+        if ensure_utc(existing.expires_at) <= current_dt:
+            raise errors.CommerceError(
+                errors.CONFIRMATION_EXPIRED,
+                "This confirmation ID has expired. Please preview the order again.",
+                status_code=400,
+            )
+        raise errors.CommerceError(
+            errors.CONFIRMATION_INVALID,
+            "Confirmation ID could not be consumed.",
+            status_code=400,
+        )
+
+    conf = db.execute(
+        select(Confirmation).where(Confirmation.id == params.confirmation_id)
+    ).scalar_one()
+
+    try:
+        # 2. Check cart version matches
+        profile = get_or_create_profile(db, user)
+        cart = get_or_create_cart(db, user.id)
+        if not cart.items or not cart.restaurant_id:
+            raise errors.CommerceError(errors.CART_CHANGED, "Cart is empty or changed since preview.", status_code=409)
+        if cart.version != conf.cart_version:
+            raise errors.CommerceError(
+                errors.CART_CHANGED,
+                "Cart was modified after preview. Please preview the order again.",
+                status_code=409,
             )
 
-    # 5. Create order, mark confirmation used, clear cart
-    user_lat, user_lng, address = get_user_location(db, profile)
-    eta = compute_eta_minutes(max_prep, rest.lat, rest.lng, user_lat, user_lng)
-    order = Order(
-        id=str(uuid.uuid4()),
-        user_id=user.id,
-        restaurant_id=rest.id,
-        restaurant_name=policy.sanitize_name(rest.name, 120),
-        status="PLACED",
-        total=recomputed_total,
-        eta_minutes=eta,
-        address=address,
-        placed_at=current_dt,
-        cancelled_at=None,
-        stage_timings_json=default_stage_timings(eta),
-    )
-    db.add(order)
-    db.flush()
-    for oi in order_items_data:
-        db.add(OrderItem(order_id=order.id, **oi))
+        # 3. Re-check restaurant, availability, policy, and prices
+        rest = db.get(Restaurant, cart.restaurant_id)
+        if rest is None:
+            raise errors.CommerceError(errors.NOT_FOUND, "Restaurant not found.", status_code=404)
+        if policy.normalize_city(rest.city) != policy.normalize_city(profile.city):
+            raise errors.CommerceError(errors.OUT_OF_CITY, "Restaurant is outside your delivery city.", status_code=400)
+        if not is_open_at(rest.open_hours, rest.is_open, current_dt):
+            raise errors.CommerceError(
+                errors.RESTAURANT_CLOSED,
+                f"Restaurant {policy.sanitize_name(rest.name)} is currently closed.",
+                status_code=400,
+            )
 
-    conf.used_at = current_dt
-    for ci in list(cart.items):
-        db.delete(ci)
-    cart.items = []
-    cart.restaurant_id = None
-    cart.version += 1
-    cart.updated_at = current_dt
-    db.commit()
+        eff_diet, eff_allergens = effective_constraints(profile, cart)
+        recomputed_total = 0
+        max_prep = 0
+        order_items_data: list[dict] = []
+        for ci in cart.items:
+            dish = db.get(Dish, ci.dish_id)
+            if dish is None or not dish.is_available:
+                raise errors.CommerceError(errors.NOT_FOUND, f"Dish {ci.dish_id} is no longer available.", status_code=400)
+            pol = policy.check_dish(dish, eff_diet, eff_allergens)
+            if not pol.ok:
+                raise errors.CommerceError(pol.code or errors.DIET_CONFLICT, pol.reason or "Policy violation.", status_code=400)
+            line_total = int(dish.price) * int(ci.quantity)
+            recomputed_total += line_total
+            max_prep = max(max_prep, int(dish.prep_minutes))
+            order_items_data.append(
+                {
+                    "dish_id": dish.id,
+                    "dish_name": policy.sanitize_name(dish.name, 120),
+                    "unit_price": int(dish.price),
+                    "quantity": int(ci.quantity),
+                    "prep_minutes": int(dish.prep_minutes),
+                    "veg_type": dish.veg_type,
+                    "jain_friendly": bool(dish.jain_friendly),
+                    "allergens_json": policy.normalize_allergens(dish.allergens_json or []),
+                }
+            )
+
+        if recomputed_total != conf.total:
+            raise errors.CommerceError(
+                errors.CART_CHANGED,
+                f"Order total changed from ₹{conf.total} to ₹{recomputed_total}. Please preview again.",
+                status_code=409,
+            )
+
+        # 4. High-value acknowledgement check (strictly > 2000)
+        if recomputed_total > HIGH_VALUE_THRESHOLD:
+            if params.acknowledged_total != recomputed_total:
+                raise errors.CommerceError(
+                    errors.HIGH_VALUE_ACK_REQUIRED,
+                    f"Orders above ₹{HIGH_VALUE_THRESHOLD} require acknowledged_total={recomputed_total}.",
+                    status_code=400,
+                    details={"required_acknowledged_total": recomputed_total},
+                )
+
+        # 5. Create order & clear cart (confirmation already marked used_at atomically)
+        user_lat, user_lng, address = get_user_location(db, profile)
+        eta = compute_eta_minutes(max_prep, rest.lat, rest.lng, user_lat, user_lng)
+        order = Order(
+            id=str(uuid.uuid4()),
+            user_id=user.id,
+            restaurant_id=rest.id,
+            restaurant_name=policy.sanitize_name(rest.name, 120),
+            status="PLACED",
+            total=recomputed_total,
+            eta_minutes=eta,
+            address=address,
+            placed_at=current_dt,
+            cancelled_at=None,
+            stage_timings_json=default_stage_timings(eta),
+        )
+        db.add(order)
+        db.flush()
+        for oi in order_items_data:
+            db.add(OrderItem(order_id=order.id, **oi))
+
+        for ci in list(cart.items):
+            db.delete(ci)
+        cart.items = []
+        cart.restaurant_id = None
+        cart.version += 1
+        cart.updated_at = current_dt
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
     return PlaceOrderOutput(
         order_id=order.id,
@@ -872,3 +923,77 @@ def cancel_order(db: Session, user: User, order_id: str) -> CancelOrderOutput:
         status="CANCELLED",
         cancelled_at=current_dt.isoformat(),
     )
+
+
+def get_usual_order(db: Session, user: User) -> dict:
+    """3.6: Deterministically compute 'Your usual' from the orders table.
+
+    Finds the restaurant with the most repeated orders (>= 2 non-cancelled orders)
+    and returns its most frequently ordered dishes checked against current policy
+    and opening hours.
+    """
+    from collections import Counter
+
+    orders = (
+        db.execute(
+            select(Order)
+            .options(selectinload(Order.items))
+            .where(Order.user_id == user.id, Order.status != "CANCELLED")
+            .order_by(desc(Order.placed_at))
+        )
+        .scalars()
+        .all()
+    )
+    rest_counts: Counter[str] = Counter(o.restaurant_id for o in orders)
+    eligible = [(rid, cnt) for rid, cnt in rest_counts.most_common() if cnt >= 2]
+    if not eligible:
+        return {"found": False, "reason": "You need at least 2 past orders from the same restaurant for a usual order.", "items": [], "blocked": []}
+
+    top_rid, order_count = eligible[0]
+    rest = db.get(Restaurant, top_rid)
+    if rest is None:
+        return {"found": False, "reason": "Your usual restaurant is no longer available.", "items": [], "blocked": []}
+
+    current_dt = now_utc()
+    rest_open = is_open_at(rest.open_hours, rest.is_open, current_dt)
+    item_counts: Counter[str] = Counter()
+    for o in orders:
+        if o.restaurant_id == top_rid:
+            for oi in o.items:
+                item_counts[oi.dish_id] += 1
+
+    profile = get_or_create_profile(db, user)
+    cart = get_or_create_cart(db, user.id)
+    eff_diet, eff_allergens = effective_constraints(profile, cart)
+
+    allowed_items: list[dict] = []
+    blocked_items: list[dict] = []
+    for dish_id, freq in item_counts.most_common(5):
+        dish = db.get(Dish, dish_id)
+        if dish is None or not dish.is_available:
+            blocked_items.append({"dish_id": dish_id, "name": dish_id, "reason": "Dish is currently unavailable."})
+            continue
+        pol = policy.check_dish(dish, eff_diet, eff_allergens)
+        if not pol.ok:
+            blocked_items.append({"dish_id": dish.id, "name": policy.sanitize_name(dish.name, 120), "reason": pol.reason or pol.code or "Blocked by constraints."})
+            continue
+        allowed_items.append(
+            {
+                "dish_id": dish.id,
+                "name": policy.sanitize_name(dish.name, 120),
+                "price": int(dish.price),
+                "veg_type": dish.veg_type,
+                "order_count": freq,
+            }
+        )
+
+    return {
+        "found": True,
+        "restaurant_id": rest.id,
+        "restaurant_name": policy.sanitize_name(rest.name, 120),
+        "order_count": order_count,
+        "is_open": rest_open,
+        "open_hours": rest.open_hours,
+        "items": allowed_items,
+        "blocked": blocked_items,
+    }

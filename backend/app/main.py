@@ -28,9 +28,13 @@ def create_app() -> FastAPI:
         import threading
         from backend.app.voice import tts as voice_tts
 
+        cfg = get_settings()
+        if cfg.is_production and cfg.fixed_clock_iso:
+            raise RuntimeError("Refusing to start in production with FIXED_CLOCK_ISO set.")
+
         init_db()
-        # Pre-warm local mesm-tts in background so the very first voice reply is instant (~64 ms)
-        if voice_tts.mesm_tts_available():
+        # Load/warm local TTS lazily only when VOICE_ENABLED=true
+        if cfg.voice_enabled and voice_tts.mesm_tts_available():
             threading.Thread(target=voice_tts.get_mesm_tts, daemon=True).start()
         async with mcp_server.session_manager.run():
             yield
@@ -53,6 +57,13 @@ def create_app() -> FastAPI:
     @app.get("/health")
     def health():
         return {"status": "ok"}
+
+    @app.get("/api/suggestions")
+    def suggestions_endpoint(city: str = "Bengaluru"):
+        from backend.app.suggestions.context import build_suggestions, fetch_weather_cached
+
+        weather = fetch_weather_cached(city)
+        return build_suggestions(city, weather=weather)
 
     # Declare API routes first
     app.include_router(auth_router)

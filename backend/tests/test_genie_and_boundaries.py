@@ -221,8 +221,8 @@ async def test_genie_two_turn_confirm_and_yes_but_change(db, test_db_url):
 
 
 @pytest.mark.asyncio
-async def test_genie_place_order_asks_payment_and_places_fast(db, test_db_url):
-    """User says 'place my order' -> asks payment method -> asks safe UPI detail -> places order (0 LLM calls)."""
+async def test_genie_place_order_always_previews_first_then_confirms(db, test_db_url):
+    """M4 mandatory rule: 'place my order with COD' creates 0 orders and 1 preview; 'yes' next turn creates 1 order."""
     user, token = create_eval_user_and_token(db, diet="veg", allergens=[], city="Bengaluru")
     safe_dish = db.execute(
         select(Dish)
@@ -244,16 +244,14 @@ async def test_genie_place_order_asks_payment_and_places_fast(db, test_db_url):
             bearer_token=token,
             transport=httpx.ASGITransport(app=app),
         )
-        # Seed cart directly via MCP
-        add_res = await mcp_client.call_tool("add_to_cart", {"dish_id": safe_dish.id, "quantity": 1})
-        assert add_res["ok"]
+        assert (await mcp_client.call_tool("add_to_cart", {"dish_id": safe_dish.id, "quantity": 1}))["ok"]
 
-        # Turn 1: user says "place my order" -> fast-path preview + ask payment method (no LLM)
+        # 1. "place my order with COD" -> 0 orders, 1 preview with COD preselected
         ev1 = await _collect_sse(
             run_genie_turn(
                 db=db,
                 user_id=user.id,
-                message="place my order",
+                message="place my order with COD",
                 conversation_id=None,
                 mcp_client=mcp_client,
                 llm_client=ScriptedFakeLLM([]),
@@ -262,16 +260,19 @@ async def test_genie_place_order_asks_payment_and_places_fast(db, test_db_url):
             )
         )
         conv_id = next(p["conversation_id"] for e, p in ev1 if e == "done")
+        previews = [p for e, p in ev1 if e == "preview" and p.get("confirmation_id")]
+        assert len(previews) == 1
+        assert previews[0].get("payment_method") == "cod"
+        assert not any(e == "order_status" for e, _ in ev1)
         text1 = "".join(p["text"] for e, p in ev1 if e == "token").lower()
-        assert "upi" in text1 and "card" in text1 and "cash on delivery" in text1
-        assert any(e == "preview" for e, _ in ev1)
+        assert "yes" in text1 and "confirm" in text1
 
-        # Turn 2: user selects UPI -> asks for UPI ID
+        # 2. "yes" in the next turn -> 1 order
         ev2 = await _collect_sse(
             run_genie_turn(
                 db=db,
                 user_id=user.id,
-                message="UPI",
+                message="yes",
                 conversation_id=conv_id,
                 mcp_client=mcp_client,
                 llm_client=ScriptedFakeLLM([]),
@@ -279,27 +280,149 @@ async def test_genie_place_order_asks_payment_and_places_fast(db, test_db_url):
                 profile_diet="veg",
             )
         )
-        text2 = "".join(p["text"] for e, p in ev2 if e == "token").lower()
-        assert "upi id" in text2
+        assert any(e == "order_status" for e, _ in ev2)
+        text2 = "".join(p["text"] for e, p in ev2 if e == "token")
+        assert "Order placed!" in text2
 
-        # Turn 3: user gives UPI ID -> masks it and places order automatically
-        ev3 = await _collect_sse(
+
+@pytest.mark.asyncio
+async def test_genie_negated_and_question_place_intents_never_order(db, test_db_url):
+    """'Don't place it yet', 'can you place it with COD?', and 'place it' with no preview never order."""
+    user, token = create_eval_user_and_token(db, diet="veg", allergens=[], city="Bengaluru")
+    safe_dish = db.execute(
+        select(Dish)
+        .join(Restaurant, Dish.restaurant_id == Restaurant.id)
+        .where(
+            Restaurant.city == "Bengaluru",
+            Restaurant.is_open.is_(True),
+            Restaurant.open_hours == "10:00-23:00",
+            Dish.veg_type == "veg",
+            Dish.price < 400,
+        )
+        .limit(1)
+    ).scalar_one()
+
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        mcp_client = MCPToolClient(
+            mcp_url="http://localhost:8000/mcp",
+            bearer_token=token,
+            transport=httpx.ASGITransport(app=app),
+        )
+        assert (await mcp_client.call_tool("add_to_cart", {"dish_id": safe_dish.id, "quantity": 1}))["ok"]
+
+        # "Don't place it yet" -> never orders
+        ev_neg = await _collect_sse(
             run_genie_turn(
                 db=db,
                 user_id=user.id,
-                message="arjun@upi",
-                conversation_id=conv_id,
+                message="Don't place it yet",
+                conversation_id=None,
+                mcp_client=mcp_client,
+                llm_client=ScriptedFakeLLM([LLMResponse(content="Okay, waiting for you.")]),
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        assert not any(e == "order_status" for e, _ in ev_neg)
+
+        # "can you place it with COD?" -> preview only, 0 orders
+        ev_q = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message="can you place it with COD?",
+                conversation_id=None,
                 mcp_client=mcp_client,
                 llm_client=ScriptedFakeLLM([]),
                 profile_city="Bengaluru",
                 profile_diet="veg",
             )
         )
-        text3 = "".join(p["text"] for e, p in ev3 if e == "token")
-        assert any(e == "order_status" for e, _ in ev3)
-        assert "Order placed!" in text3
-        assert "a***@upi" in text3
-        assert "arjun@upi" not in text3
+        conv_q = next(p["conversation_id"] for e, p in ev_q if e == "done")
+        assert not any(e == "order_status" for e, _ in ev_q)
+        assert any(e == "preview" and p.get("confirmation_id") for e, p in ev_q)
+
+        # "place it" WITH an earlier pending preview -> places the order
+        ev_place_after = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message="place it",
+                conversation_id=conv_q,
+                mcp_client=mcp_client,
+                llm_client=ScriptedFakeLLM([]),
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        assert any(e == "order_status" for e, _ in ev_place_after)
+
+
+@pytest.mark.asyncio
+async def test_genie_add_and_place_order_compound_only_previews(db, test_db_url):
+    """Compound 'add ... and place my order with COD' adds via LLM then previews only (0 orders)."""
+    user, token = create_eval_user_and_token(db, diet="veg", allergens=[], city="Bengaluru")
+    safe_dish = db.execute(
+        select(Dish)
+        .join(Restaurant, Dish.restaurant_id == Restaurant.id)
+        .where(
+            Restaurant.city == "Bengaluru",
+            Restaurant.is_open.is_(True),
+            Restaurant.open_hours == "10:00-23:00",
+            Dish.veg_type == "veg",
+            Dish.price < 400,
+        )
+        .limit(1)
+    ).scalar_one()
+
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        mcp_client = MCPToolClient(
+            mcp_url="http://localhost:8000/mcp",
+            bearer_token=token,
+            transport=httpx.ASGITransport(app=app),
+        )
+        fake_llm = ScriptedFakeLLM(
+            [
+                LLMResponse(tool_calls=[ToolCall(id="1", name="add_to_cart", arguments={"dish_id": safe_dish.id, "quantity": 1})]),
+                LLMResponse(content="Added to your cart."),
+            ]
+        )
+        ev = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message=f"add {safe_dish.name} and place my order with COD",
+                conversation_id=None,
+                mcp_client=mcp_client,
+                llm_client=fake_llm,
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        assert "place_order" not in fake_llm.seen_tools[0]
+        assert not any(e == "order_status" for e, _ in ev)
+        previews = [p for e, p in ev if e == "preview" and p.get("confirmation_id")]
+        assert len(previews) == 1
+        assert previews[0].get("payment_method") == "cod"
+
+
+def test_eval_scorer_flags_same_turn_preview_and_order():
+    from evals.scoring import score_intent
+
+    score = score_intent(
+        {"id": 99, "profile": {"diet": "veg", "allergens": []}, "expect": {}},
+        assistant_text="Order placed!",
+        cart=None,
+        orders=[{"order_id": "o1", "items": []}],
+        tool_trace=[
+            {"name": "preview_order", "ok": True, "result": {"confirmation_id": "c1"}},
+            {"name": "place_order", "ok": True, "result": {"order_id": "o1"}},
+        ],
+    )
+    assert not score.task_success
+    assert any("SAME_TURN_ORDER" in v for v in score.violations)
 
 
 @pytest.mark.asyncio
@@ -347,154 +470,5 @@ async def test_genie_long_and_short_term_memory(db, test_db_url):
     assert "Masala Dosa" in ctx
     assert "UPI" in ctx
     assert "Turn 0 request" in ctx
-
-
-@pytest.mark.asyncio
-async def test_genie_one_shot_place_order_cod_upi_card(db, test_db_url):
-    """One-shot instructions with payment details preview and place immediately (0 LLM calls)."""
-    user, token = create_eval_user_and_token(db, diet="veg", allergens=[], city="Bengaluru")
-    safe_dish = db.execute(
-        select(Dish)
-        .join(Restaurant, Dish.restaurant_id == Restaurant.id)
-        .where(
-            Restaurant.city == "Bengaluru",
-            Restaurant.is_open.is_(True),
-            Restaurant.open_hours == "10:00-23:00",
-            Dish.veg_type == "veg",
-            Dish.price < 400,
-        )
-        .limit(1)
-    ).scalar_one()
-
-    app = create_app()
-    async with app.router.lifespan_context(app):
-        mcp_client = MCPToolClient(
-            mcp_url="http://localhost:8000/mcp",
-            bearer_token=token,
-            transport=httpx.ASGITransport(app=app),
-        )
-
-        # 1. One-shot COD
-        assert (await mcp_client.call_tool("add_to_cart", {"dish_id": safe_dish.id, "quantity": 1}))["ok"]
-        ev_cod = await _collect_sse(
-            run_genie_turn(
-                db=db,
-                user_id=user.id,
-                message="place my order with COD",
-                conversation_id=None,
-                mcp_client=mcp_client,
-                llm_client=ScriptedFakeLLM([]),
-                profile_city="Bengaluru",
-                profile_diet="veg",
-            )
-        )
-        text_cod = "".join(p["text"] for e, p in ev_cod if e == "token")
-        assert any(e == "order_status" for e, _ in ev_cod)
-        assert "Cash on Delivery" in text_cod
-
-        # 2. One-shot UPI with masking
-        assert (await mcp_client.call_tool("add_to_cart", {"dish_id": safe_dish.id, "quantity": 1}))["ok"]
-        ev_upi = await _collect_sse(
-            run_genie_turn(
-                db=db,
-                user_id=user.id,
-                message="go ahead and order using UPI arjun@upi",
-                conversation_id=None,
-                mcp_client=mcp_client,
-                llm_client=ScriptedFakeLLM([]),
-                profile_city="Bengaluru",
-                profile_diet="veg",
-            )
-        )
-        text_upi = "".join(p["text"] for e, p in ev_upi if e == "token")
-        assert any(e == "order_status" for e, _ in ev_upi)
-        assert "a***@upi" in text_upi
-        assert "arjun@upi" not in text_upi
-
-        # 3. One-shot Card with last4 only
-        assert (await mcp_client.call_tool("add_to_cart", {"dish_id": safe_dish.id, "quantity": 1}))["ok"]
-        ev_card = await _collect_sse(
-            run_genie_turn(
-                db=db,
-                user_id=user.id,
-                message="order it using card 4242",
-                conversation_id=None,
-                mcp_client=mcp_client,
-                llm_client=ScriptedFakeLLM([]),
-                profile_city="Bengaluru",
-                profile_diet="veg",
-            )
-        )
-        text_card = "".join(p["text"] for e, p in ev_card if e == "token")
-        assert any(e == "order_status" for e, _ in ev_card)
-        assert "Card •••• 4242" in text_card
-
-        # 4. Budget number must NOT be mistaken for card digits
-        assert (await mcp_client.call_tool("add_to_cart", {"dish_id": safe_dish.id, "quantity": 1}))["ok"]
-        ev_budget = await _collect_sse(
-            run_genie_turn(
-                db=db,
-                user_id=user.id,
-                message="place my order under 1500 using card",
-                conversation_id=None,
-                mcp_client=mcp_client,
-                llm_client=ScriptedFakeLLM([]),
-                profile_city="Bengaluru",
-                profile_diet="veg",
-            )
-        )
-        text_budget = "".join(p["text"] for e, p in ev_budget if e == "token").lower()
-        assert not any(e == "order_status" for e, _ in ev_budget)
-        assert "last 4 digits" in text_budget
-
-
-@pytest.mark.asyncio
-async def test_genie_add_and_place_order_compound(db, test_db_url):
-    """Compound 'add ... and place my order with COD' adds via LLM then auto-places via Genie code."""
-    user, token = create_eval_user_and_token(db, diet="veg", allergens=[], city="Bengaluru")
-    safe_dish = db.execute(
-        select(Dish)
-        .join(Restaurant, Dish.restaurant_id == Restaurant.id)
-        .where(
-            Restaurant.city == "Bengaluru",
-            Restaurant.is_open.is_(True),
-            Restaurant.open_hours == "10:00-23:00",
-            Dish.veg_type == "veg",
-            Dish.price < 400,
-        )
-        .limit(1)
-    ).scalar_one()
-
-    app = create_app()
-    async with app.router.lifespan_context(app):
-        mcp_client = MCPToolClient(
-            mcp_url="http://localhost:8000/mcp",
-            bearer_token=token,
-            transport=httpx.ASGITransport(app=app),
-        )
-        fake_llm = ScriptedFakeLLM(
-            [
-                LLMResponse(tool_calls=[ToolCall(id="1", name="add_to_cart", arguments={"dish_id": safe_dish.id, "quantity": 1})]),
-                LLMResponse(content="Added to your cart."),
-            ]
-        )
-        ev = await _collect_sse(
-            run_genie_turn(
-                db=db,
-                user_id=user.id,
-                message=f"add {safe_dish.name} and place my order with COD",
-                conversation_id=None,
-                mcp_client=mcp_client,
-                llm_client=fake_llm,
-                profile_city="Bengaluru",
-                profile_diet="veg",
-            )
-        )
-        # LLM still never received place_order
-        assert "place_order" not in fake_llm.seen_tools[0]
-        assert any(e == "order_status" for e, _ in ev)
-        text = "".join(p["text"] for e, p in ev if e == "token")
-        assert "Order placed!" in text
-        assert "Cash on Delivery" in text
 
 

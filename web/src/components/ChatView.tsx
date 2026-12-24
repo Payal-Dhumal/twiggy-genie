@@ -18,8 +18,8 @@ import {
   Trash2,
   Volume2,
 } from "lucide-react";
-import { ApiError, api, streamChat } from "../api";
-import type { Cart, ChatMessage, Order, PreviewOrder, Profile, ToolTraceItem } from "../types";
+import { ApiError, api, streamChat, subscribeOrdersStream } from "../api";
+import type { Cart, ChatMessage, FoodCardItem, Order, PreviewOrder, Profile, ToolTraceItem } from "../types";
 import { OrderTracker } from "./OrderTracker";
 import { SafeMarkdown } from "./SafeMarkdown";
 import { VoiceCallBar, type VoiceCallState } from "./VoiceCallBar";
@@ -37,16 +37,6 @@ interface DishOption {
   jain_friendly?: boolean;
   allergens?: string[];
   veg_type?: string;
-}
-
-interface RestaurantOption {
-  id: string;
-  name: string;
-  rating: number;
-  eta_minutes: number;
-  is_open: boolean;
-  open_hours?: string;
-  dishes: DishOption[];
 }
 
 interface FlatFoodCard {
@@ -75,108 +65,26 @@ function spiceLabel(level: number): string | null {
   return "Very spicy";
 }
 
-function extractFoodCards(trace?: ToolTraceItem[], assistantContent?: string): FlatFoodCard[] {
-  if (!trace || !trace.length) return [];
-  const replyLower = (assistantContent || "").toLowerCase();
-
-  const allCandidates: RestaurantOption[] = [];
-  for (let i = trace.length - 1; i >= 0; i--) {
-    const t = trace[i];
-    if (!t.ok || !t.result || typeof t.result !== "object") continue;
-    const res = t.result as Record<string, any>;
-    if (t.name === "search_restaurants" && Array.isArray(res.restaurants)) {
-      for (const r of res.restaurants) {
-        if (r && Array.isArray(r.matching_dishes) && r.matching_dishes.length > 0) {
-          allCandidates.push({
-            id: r.id,
-            name: r.name,
-            rating: r.rating,
-            eta_minutes: r.eta_minutes,
-            is_open: Boolean(r.is_open),
-            open_hours: typeof r.open_hours === "string" ? r.open_hours : undefined,
-            dishes: r.matching_dishes,
-          });
-        }
-      }
-      break;
-    }
-    if (t.name === "get_menu" && Array.isArray(res.dishes) && res.dishes.length > 0) {
-      allCandidates.push({
-        id: res.restaurant_id,
-        name: res.restaurant_name,
-        rating: res.rating,
-        eta_minutes: res.eta_minutes,
-        is_open: Boolean(res.is_open),
-        open_hours: typeof res.open_hours === "string" ? res.open_hours : undefined,
-        dishes: res.dishes,
-      });
-      break;
-    }
-  }
-
-  // Prefer currently open restaurants; if none are open right now, still show options labeled Closed.
-  const openRestaurants = allCandidates.filter((r) => r.is_open);
-  const allRestaurants = openRestaurants.length > 0 ? openRestaurants : allCandidates;
-
-  if (!allRestaurants.length) return [];
-
-  // First try matching restaurants & dishes explicitly mentioned in the assistant reply
-  const matched: FlatFoodCard[] = [];
-  const seenKeys = new Set<string>();
-  if (replyLower.trim()) {
-    for (const r of allRestaurants) {
-      if (!replyLower.includes(r.name.toLowerCase())) continue;
-      for (const d of r.dishes) {
-        const nameLow = d.name.toLowerCase();
-        if (!replyLower.includes(nameLow)) continue;
-        const dedupeKey = `${r.id}|${nameLow}`;
-        if (seenKeys.has(dedupeKey)) continue;
-        seenKeys.add(dedupeKey);
-        matched.push({
-          restaurantId: r.id,
-          restaurantName: r.name,
-          restaurantRating: r.rating,
-          dish: d,
-          etaMinutes: typeof d.eta_minutes === "number" ? d.eta_minutes : r.eta_minutes,
-          isOpen: r.is_open,
-          openHours: r.open_hours,
-        });
-      }
-    }
-  }
-  if (matched.length > 0) return matched;
-
-  // Otherwise (when the assistant gives a short 1-sentence intro without repeating a list),
-  // show 1 top distinct dish per restaurant (up to 4 consistent cards).
-  const fallback: FlatFoodCard[] = [];
-  for (const r of allRestaurants.slice(0, 4)) {
-    const d = r.dishes[0];
-    if (!d) continue;
-    const dedupeKey = `${r.id}|${d.name.toLowerCase()}`;
-    if (seenKeys.has(dedupeKey)) continue;
-    seenKeys.add(dedupeKey);
-    fallback.push({
-      restaurantId: r.id,
-      restaurantName: r.name,
-      restaurantRating: r.rating,
-      dish: d,
-      etaMinutes: typeof d.eta_minutes === "number" ? d.eta_minutes : r.eta_minutes,
-      isOpen: r.is_open,
-      openHours: r.open_hours,
-    });
-  }
-  return fallback;
-}
-
-function stripDuplicateListText(content: string): string {
-  const lines = content.replace(/\r\n/g, "\n").split("\n");
-  const kept: string[] = [];
-  for (const line of lines) {
-    const t = line.trim();
-    if (/^\d+\.\s+/.test(t) || /^[-*•]\s+/.test(t)) continue;
-    kept.push(line);
-  }
-  return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+function foodItemToCard(item: FoodCardItem): FlatFoodCard {
+  return {
+    restaurantId: item.restaurant_id,
+    restaurantName: item.restaurant,
+    restaurantRating: typeof item.rating === "number" ? item.rating : 0,
+    dish: {
+      id: item.dish_id,
+      name: item.name,
+      price: item.price,
+      spice_level: item.spice ?? 0,
+      eta_minutes: item.eta_min ?? null,
+      rating: typeof item.rating === "number" ? item.rating : 0,
+      jain_friendly: Boolean(item.jain_friendly),
+      allergens: Array.isArray(item.allergens) ? item.allergens : undefined,
+      veg_type: item.diet,
+    },
+    etaMinutes: typeof item.eta_min === "number" ? item.eta_min : 30,
+    isOpen: Boolean(item.open),
+    openHours: item.opens_at || undefined,
+  };
 }
 
 function FoodRecommendationCards({
@@ -218,8 +126,8 @@ function FoodRecommendationCards({
 
               <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                 {!card.isOpen && (
-                  <span className="px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-700 font-medium">
-                    Closed{card.openHours ? ` (${card.openHours})` : ""}
+                  <span className="px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-800 font-medium">
+                    {card.openHours ? `Opens ${card.openHours}` : "Closed"}
                   </span>
                 )}
                 {diet && (
@@ -227,40 +135,35 @@ function FoodRecommendationCards({
                 )}
                 <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">
                   <Clock className="w-3 h-3 text-slate-500" />
-                  ETA {card.etaMinutes} min
+                  {card.etaMinutes} min
                 </span>
-                {typeof d.prep_minutes === "number" && (
-                  <span className="px-1.5 py-0.5 rounded bg-slate-50 text-slate-500">
-                    Prep {d.prep_minutes} min
-                  </span>
-                )}
                 {spice && (
-                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-orange-50 text-twiggy-700 font-medium">
+                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-orange-50 text-[#c2410c] font-medium">
                     <Flame className="w-3 h-3" />
                     {spice}
                   </span>
                 )}
               </div>
 
-              <div className="text-[11px] text-slate-500">
-                {allergens === null
-                  ? "Allergen info unavailable"
-                  : allergens.length > 0
-                  ? `Contains: ${allergens.join(", ")}`
-                  : "No listed allergens"}
-              </div>
+              {(allergens === null || allergens.length > 0) && (
+                <div className="text-[11px] text-slate-600">
+                  {allergens === null
+                    ? "Allergen info unavailable"
+                    : `Contains: ${allergens.join(", ")}`}
+                </div>
+              )}
             </div>
 
             <button
               type="button"
               disabled={disabled || !card.isOpen}
               onClick={() => onAddToCart(card)}
-              className={`w-full py-1.5 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition disabled:opacity-50 ${
+              className={`w-full min-h-[36px] py-1.5 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-orange-500 ${
                 !card.isOpen
                   ? "bg-slate-200 text-slate-600 cursor-not-allowed"
                   : isAdded
-                  ? "bg-emerald-600 text-white"
-                  : "bg-twiggy-500 hover:bg-twiggy-600 text-white"
+                  ? "bg-emerald-700 text-white"
+                  : "bg-[#c2410c] hover:bg-[#9a3412] text-white"
               }`}
             >
               {!card.isOpen ? (
@@ -363,16 +266,21 @@ export function ChatView({ profile }: { profile: Profile }) {
     api.listOrders().then(setOrders).catch(() => {});
   }, []);
 
-  // Poll active orders so delivery status and stage timings advance live
+  // Push live updates over SSE (Bug 4: no setInterval polling)
   const hasActiveOrder = orders.some(
     (o) => o.status !== "DELIVERED" && o.status !== "CANCELLED"
   );
   useEffect(() => {
     if (!hasActiveOrder) return;
-    const id = window.setInterval(() => {
-      api.listOrders().then(setOrders).catch(() => {});
-    }, 10000);
-    return () => window.clearInterval(id);
+    const unsubscribe = subscribeOrdersStream({
+      onOrderStatus: (updated) => {
+        setOrders((prev) => {
+          const rest = prev.filter((x) => x.order_id !== updated.order_id);
+          return [updated, ...rest];
+        });
+      },
+    });
+    return unsubscribe;
   }, [hasActiveOrder]);
 
   useEffect(() => {
@@ -438,6 +346,11 @@ export function ChatView({ profile }: { profile: Profile }) {
           }
           setMessages((prev) =>
             prev.map((m) => (m.id === asstId ? { ...m, tool_trace: [...trace] } : m))
+          );
+        },
+        onCards: (items) => {
+          setMessages((prev) =>
+            prev.map((m) => (m.id === asstId ? { ...m, cards: items } : m))
           );
         },
         onCart: (c) => setCart(c),
@@ -924,13 +837,10 @@ export function ChatView({ profile }: { profile: Profile }) {
 
           {messages.map((m, idx) => {
             const foodCards =
-              m.role === "assistant" && m.tool_trace
-                ? extractFoodCards(m.tool_trace, m.content)
+              m.role === "assistant" && Array.isArray(m.cards) && m.cards.length > 0
+                ? m.cards.map(foodItemToCard)
                 : [];
-            const displayText =
-              m.role === "assistant" && foodCards.length > 0
-                ? stripDuplicateListText(m.content)
-                : m.content;
+            const displayText = m.content;
             const isLastAssistant = idx === messages.length - 1 && m.role === "assistant";
 
             return (
@@ -938,7 +848,7 @@ export function ChatView({ profile }: { profile: Profile }) {
                 <div
                   className={`max-w-[88%] rounded-2xl px-4 py-3 text-sm break-words ${
                     m.role === "user"
-                      ? "bg-twiggy-500 text-white shadow-sm whitespace-pre-wrap"
+                      ? "bg-[#c2410c] text-white shadow-sm whitespace-pre-wrap"
                       : "bg-slate-50 text-slate-800 border border-slate-200 shadow-sm"
                   }`}
                 >
