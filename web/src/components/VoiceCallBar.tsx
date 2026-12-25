@@ -17,10 +17,12 @@ interface VoiceCallBarProps {
 }
 
 const TARGET_SAMPLE_RATE = 16000;
-const BASE_SPEECH_RMS_THRESHOLD = 0.016;
-const SILENCE_MS_TO_END = 550;
-const MIN_SPEECH_MS = 200;
-const MAX_UTTERANCE_MS = 6500;
+const BASE_SPEECH_RMS_THRESHOLD = 0.008;
+const MAX_SPEECH_RMS_THRESHOLD = 0.032;
+const MAX_NOISE_FLOOR = 0.012;
+const SILENCE_MS_TO_END = 650;
+const MIN_SPEECH_MS = 180;
+const MAX_UTTERANCE_MS = 8000;
 
 function downsampleToInt16(buffer: Float32Array, inputRate: number, targetRate: number): Int16Array {
   if (inputRate === targetRate) {
@@ -107,7 +109,8 @@ export function VoiceCallBar({
   const inSpeechRef = useRef(false);
   const lastVoiceAtRef = useRef(0);
   const speechStartedAtRef = useRef(0);
-  const noiseFloorRef = useRef(0.005);
+  const noiseFloorRef = useRef(0.003);
+  const preRollRef = useRef<ArrayBufferLike[]>([]);
   const closedRef = useRef(false);
   const pendingEventsRef = useRef<Array<{ event: string; data: any }>>([]);
 
@@ -122,6 +125,14 @@ export function VoiceCallBar({
     micLockedRef.current = locked;
     if (locked) {
       inSpeechRef.current = false;
+      preRollRef.current = [];
+    } else {
+      // Reset adaptive floor after playback so speaker echo never raises the threshold
+      noiseFloorRef.current = 0.003;
+      preRollRef.current = [];
+      if (audioCtxRef.current && audioCtxRef.current.state === "suspended") {
+        audioCtxRef.current.resume().catch(() => {});
+      }
     }
     cbRef.current.onTurnLockChange(locked);
   }, []);
@@ -451,23 +462,33 @@ export function VoiceCallBar({
           const rms = Math.sqrt(sumSq / input.length);
           const now = performance.now();
 
-          // Adaptive noise floor so constant fan/AC noise never keeps speech open forever
+          // Adaptive noise floor with upper cap so loud echo/bumps can never lock out speech
           if (!inSpeechRef.current) {
-            noiseFloorRef.current = noiseFloorRef.current * 0.92 + rms * 0.08;
+            const nextFloor = noiseFloorRef.current * 0.92 + rms * 0.08;
+            noiseFloorRef.current = Math.min(MAX_NOISE_FLOOR, nextFloor);
           }
-          const dynamicThreshold = Math.max(BASE_SPEECH_RMS_THRESHOLD, noiseFloorRef.current * 2.8);
+          const dynamicThreshold = Math.min(
+            MAX_SPEECH_RMS_THRESHOLD,
+            Math.max(BASE_SPEECH_RMS_THRESHOLD, noiseFloorRef.current * 2.2)
+          );
+
+          const pcm16 = downsampleToInt16(input, audioCtx.sampleRate, TARGET_SAMPLE_RATE);
 
           if (rms > dynamicThreshold) {
             if (!inSpeechRef.current) {
               inSpeechRef.current = true;
               speechStartedAtRef.current = now;
               setMicActive(true);
+              // Flush pre-roll frames so the first syllable isn't clipped
+              for (const buf of preRollRef.current) {
+                wsRef.current.send(buf);
+              }
+              preRollRef.current = [];
             }
             lastVoiceAtRef.current = now;
           }
 
           if (inSpeechRef.current) {
-            const pcm16 = downsampleToInt16(input, audioCtx.sampleRate, TARGET_SAMPLE_RATE);
             wsRef.current.send(pcm16.buffer);
 
             const elapsedMs = now - speechStartedAtRef.current;
@@ -480,6 +501,12 @@ export function VoiceCallBar({
                 setState("thinking");
                 wsRef.current.send(JSON.stringify({ type: "utterance_end" }));
               }
+            }
+          } else {
+            // Keep ~250 ms rolling pre-roll while idle
+            preRollRef.current.push(pcm16.buffer);
+            if (preRollRef.current.length > 4) {
+              preRollRef.current.shift();
             }
           }
         };
