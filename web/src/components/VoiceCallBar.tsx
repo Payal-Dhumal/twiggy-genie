@@ -17,12 +17,13 @@ interface VoiceCallBarProps {
 }
 
 const TARGET_SAMPLE_RATE = 16000;
-const BASE_SPEECH_RMS_THRESHOLD = 0.006;
-const MAX_SPEECH_RMS_THRESHOLD = 0.028;
+const BASE_SPEECH_RMS_THRESHOLD = 0.008;
+const MAX_SPEECH_RMS_THRESHOLD = 0.03;
 const MAX_NOISE_FLOOR = 0.01;
-const SILENCE_MS_TO_END = 650;
-const MIN_SPEECH_MS = 150;
-const MAX_UTTERANCE_MS = 8000;
+const SILENCE_MS_TO_END = 1500;
+const MIN_SPEECH_MS = 200;
+const MAX_UTTERANCE_MS = 15000;
+const STT_TIMEOUT_MS = 20000;
 
 function downsampleToInt16(buffer: Float32Array, inputRate: number, targetRate: number): Int16Array {
   if (inputRate === targetRate) {
@@ -101,6 +102,27 @@ export function VoiceCallBar({
   const streamRef = useRef<MediaStream | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const lastLevelUpdateRef = useRef(0);
+  const capturedBytesRef = useRef(0);
+  const silenceLoggedRef = useRef(false);
+  const sttInFlightRef = useRef(false);
+  const sttTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stateRef = useRef<VoiceCallState>("connecting");
+
+  const transitionState = useCallback((next: VoiceCallState) => {
+    if (stateRef.current !== next) {
+      console.info(`[Voice] State transition: ${stateRef.current} -> ${next}`);
+      stateRef.current = next;
+    }
+    setState(next);
+  }, []);
+
+  const clearSttTimeout = useCallback(() => {
+    if (sttTimeoutRef.current) {
+      clearTimeout(sttTimeoutRef.current);
+      sttTimeoutRef.current = null;
+    }
+    sttInFlightRef.current = false;
+  }, []);
   const currentAudioRef = useRef<HTMLAudioElement | null>(null);
   const currentObjectUrlRef = useRef<string | null>(null);
   const currentBufferSourceRef = useRef<AudioBufferSourceNode | null>(null);
@@ -130,16 +152,21 @@ export function VoiceCallBar({
     if (locked) {
       inSpeechRef.current = false;
       preRollRef.current = [];
+      capturedBytesRef.current = 0;
+      silenceLoggedRef.current = false;
     } else {
       // Reset adaptive floor after playback so speaker echo never raises the threshold
       noiseFloorRef.current = 0.003;
       preRollRef.current = [];
+      capturedBytesRef.current = 0;
+      silenceLoggedRef.current = false;
+      clearSttTimeout();
       if (audioCtxRef.current && audioCtxRef.current.state === "suspended") {
         audioCtxRef.current.resume().catch(() => {});
       }
     }
     cbRef.current.onTurnLockChange(locked);
-  }, []);
+  }, [clearSttTimeout]);
 
   const flushPendingEvents = useCallback(() => {
     clearFallbackTimer();
@@ -186,12 +213,13 @@ export function VoiceCallBar({
   const finishPlaybackAndReactivate = useCallback(() => {
     flushPendingEvents();
     stopPlayback();
+    clearSttTimeout();
     setTurnLock(false);
-    setState("listening");
+    transitionState("listening");
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: "tts_playback_done" }));
     }
-  }, [flushPendingEvents, setTurnLock, stopPlayback]);
+  }, [clearSttTimeout, flushPendingEvents, setTurnLock, stopPlayback, transitionState]);
 
   // Allow ChatView to stop active voice narration when clicking a chat Sound button
   useEffect(() => {
@@ -204,11 +232,21 @@ export function VoiceCallBar({
     if (closedRef.current) return;
     closedRef.current = true;
     clearFallbackTimer();
+    clearSttTimeout();
     stopPlayback();
     setTurnLock(false);
     if (processorRef.current) {
+      processorRef.current.onaudioprocess = null;
       processorRef.current.disconnect();
       processorRef.current = null;
+    }
+    if (sourceNodeRef.current) {
+      sourceNodeRef.current.disconnect();
+      sourceNodeRef.current = null;
+    }
+    if (zeroGainRef.current) {
+      zeroGainRef.current.disconnect();
+      zeroGainRef.current = null;
     }
     if (playbackCtxRef.current && playbackCtxRef.current !== audioCtxRef.current) {
       playbackCtxRef.current.close().catch(() => {});
@@ -229,7 +267,7 @@ export function VoiceCallBar({
       wsRef.current.close();
       wsRef.current = null;
     }
-  }, [clearFallbackTimer, setTurnLock, stopPlayback]);
+  }, [clearFallbackTimer, clearSttTimeout, setTurnLock, stopPlayback]);
 
   const toggleMute = useCallback(() => {
     setMuted((prev) => {
@@ -242,16 +280,47 @@ export function VoiceCallBar({
     });
   }, []);
 
+  const submitUtterance = useCallback(
+    (reason: "silence" | "max_duration" | "manual") => {
+      if (closedRef.current || micLockedRef.current || sttInFlightRef.current) return;
+      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+
+      const bytes = capturedBytesRef.current;
+      inSpeechRef.current = false;
+      silenceLoggedRef.current = false;
+      setMicActive(false);
+
+      console.info(`[Voice] Recording stopped (reason=${reason})`);
+      console.info(`[Voice] Audio buffer generated (size=${bytes} bytes, format=pcm16/${TARGET_SAMPLE_RATE}Hz)`);
+
+      if (bytes <= 0) {
+        console.info("[Voice] Empty audio buffer, returning to listening");
+        capturedBytesRef.current = 0;
+        return;
+      }
+
+      sttInFlightRef.current = true;
+      setTurnLock(true);
+      transitionState("thinking");
+      console.info("[Voice] STT request started");
+      wsRef.current.send(JSON.stringify({ type: "utterance_end" }));
+
+      if (sttTimeoutRef.current) clearTimeout(sttTimeoutRef.current);
+      sttTimeoutRef.current = setTimeout(() => {
+        if (!closedRef.current && sttInFlightRef.current) {
+          console.warn("[Voice] STT/LLM request timed out; resetting to listening");
+          cbRef.current.onError("Voice request timed out. Please try speaking again.");
+          setTurnLock(false);
+          transitionState("listening");
+        }
+      }, STT_TIMEOUT_MS);
+    },
+    [setTurnLock, transitionState]
+  );
+
   const flushUtteranceNow = useCallback(() => {
-    if (closedRef.current || micLockedRef.current) return;
-    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
-    if (!inSpeechRef.current) return;
-    inSpeechRef.current = false;
-    setMicActive(false);
-    setTurnLock(true);
-    setState("thinking");
-    wsRef.current.send(JSON.stringify({ type: "utterance_end" }));
-  }, [setTurnLock]);
+    submitUtterance("manual");
+  }, [submitUtterance]);
 
   const handleEnd = useCallback(() => {
     cleanup();
@@ -339,20 +408,33 @@ export function VoiceCallBar({
 
       switch (msg.type) {
         case "ready":
+          clearSttTimeout();
           setTurnLock(false);
-          setState("listening");
+          transitionState("listening");
+          break;
+        case "stt_result":
+          clearSttTimeout();
+          console.info(
+            `[Voice] STT response received (empty=${Boolean(msg.empty)}, text=${JSON.stringify(msg.text || "")})`
+          );
+          if (msg.empty) {
+            setTurnLock(false);
+            transitionState("listening");
+          }
           break;
         case "status":
           if (msg.state === "thinking") {
             setTurnLock(true);
-            setState("thinking");
+            transitionState("thinking");
           } else if (msg.state === "speaking") {
+            clearSttTimeout();
             setTurnLock(true);
-            setState("speaking");
+            transitionState("speaking");
           } else if (msg.state === "listening") {
             if (!currentBufferSourceRef.current && !currentAudioRef.current && !cancelBrowserSpeechRef.current) {
+              clearSttTimeout();
               setTurnLock(false);
-              setState("listening");
+              transitionState("listening");
             }
           }
           break;
@@ -460,6 +542,11 @@ export function VoiceCallBar({
         zeroGainRef.current = zeroGain;
         processorRef.current = processor;
 
+        const track = stream.getAudioTracks()[0];
+        console.info(
+          `[Voice] Microphone initialized (sampleRate=${audioCtx.sampleRate}Hz, label=${track?.label || "default"}, muted=${track?.muted})`
+        );
+
         processor.onaudioprocess = (e) => {
           if (closedRef.current || micLockedRef.current || userMutedRef.current) return;
           if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
@@ -493,11 +580,17 @@ export function VoiceCallBar({
           if (rms > dynamicThreshold) {
             if (!inSpeechRef.current) {
               inSpeechRef.current = true;
+              silenceLoggedRef.current = false;
               speechStartedAtRef.current = now;
+              capturedBytesRef.current = 0;
               setMicActive(true);
+              console.info(
+                `[Voice] Speech detected (rms=${rms.toFixed(4)}, threshold=${dynamicThreshold.toFixed(4)})`
+              );
               // Flush pre-roll frames so the first syllable isn't clipped
               for (const buf of preRollRef.current) {
                 wsRef.current.send(buf);
+                capturedBytesRef.current += buf.byteLength;
               }
               preRollRef.current = [];
             }
@@ -506,17 +599,28 @@ export function VoiceCallBar({
 
           if (inSpeechRef.current) {
             wsRef.current.send(pcm16.buffer);
+            capturedBytesRef.current += pcm16.buffer.byteLength;
 
             const elapsedMs = now - speechStartedAtRef.current;
             const silenceMs = now - lastVoiceAtRef.current;
-            if (silenceMs > SILENCE_MS_TO_END || elapsedMs > MAX_UTTERANCE_MS) {
-              inSpeechRef.current = false;
-              setMicActive(false);
-              if (elapsedMs > MIN_SPEECH_MS) {
-                setTurnLock(true);
-                setState("thinking");
-                wsRef.current.send(JSON.stringify({ type: "utterance_end" }));
+
+            if (silenceMs >= 400 && !silenceLoggedRef.current) {
+              silenceLoggedRef.current = true;
+              console.info(`[Voice] Silence detected (silenceMs=${Math.round(silenceMs)}, elapsedMs=${Math.round(elapsedMs)})`);
+            } else if (silenceMs < 200) {
+              silenceLoggedRef.current = false;
+            }
+
+            if (silenceMs >= SILENCE_MS_TO_END) {
+              if (elapsedMs >= MIN_SPEECH_MS) {
+                submitUtterance("silence");
+              } else {
+                inSpeechRef.current = false;
+                setMicActive(false);
+                capturedBytesRef.current = 0;
               }
+            } else if (elapsedMs >= MAX_UTTERANCE_MS) {
+              submitUtterance("max_duration");
             }
           } else {
             // Keep ~250 ms rolling pre-roll while idle

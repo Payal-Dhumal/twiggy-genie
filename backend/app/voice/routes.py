@@ -348,8 +348,10 @@ async def voice_ws(websocket: WebSocket):
                     await unlock_and_listen()
                     continue
                 if transcript:
+                    await send_json({"type": "stt_result", "text": transcript, "empty": False})
                     active_task = asyncio.create_task(process_turn(transcript))
                 else:
+                    await send_json({"type": "stt_result", "text": "", "empty": True})
                     await unlock_and_listen()
     except WebSocketDisconnect:
         pass
