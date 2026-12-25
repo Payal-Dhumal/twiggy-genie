@@ -319,9 +319,67 @@ def synthesize_sarvam_wav(text: str, *, language_code: str = "en-IN") -> bytes |
     return base64.b64decode(audios[0])
 
 
+def cartesia_tts_available() -> bool:
+    return bool(os.getenv("CARTESIA_API_KEY", "").strip())
+
+
+def get_cartesia_tts_model() -> str:
+    return os.getenv("CARTESIA_TTS_MODEL", "sonic-3.6").strip() or "sonic-3.6"
+
+
+def get_cartesia_voice_id() -> str:
+    return os.getenv("CARTESIA_VOICE_ID", "db6b0ed5-d5d3-463d-ae85-518a07d3c2b4").strip()
+
+
+def _cartesia_cache_key(spoken: str, language_code: str) -> str:
+    return hashlib.sha256(
+        f"cartesia:{get_cartesia_tts_model()}:{get_cartesia_voice_id()}:{language_code}:{spoken}".encode("utf-8")
+    ).hexdigest()
+
+
+def synthesize_cartesia_wav(text: str, *, language_code: str = "en") -> bytes | None:
+    """Synthesize speech using Cartesia Sonic (/tts/bytes) as fallback after Sarvam."""
+    api_key = os.getenv("CARTESIA_API_KEY", "").strip()
+    if not api_key:
+        return None
+    spoken = clean_text_for_speech(text)
+    if not spoken:
+        return None
+    import httpx
+
+    api_version = os.getenv("CARTESIA_VERSION", "2026-08-14").strip()
+    payload: dict[str, Any] = {
+        "model_id": get_cartesia_tts_model(),
+        "transcript": spoken,
+        "voice": {"mode": "id", "id": get_cartesia_voice_id()},
+        "language": "hi" if language_code.startswith("hi") else "en",
+        "output_format": {
+            "container": "wav",
+            "encoding": "pcm_s16le",
+            "sample_rate": 24000,
+        },
+    }
+    with httpx.Client(timeout=10.0) as client:
+        resp = client.post(
+            "https://api.cartesia.ai/tts/bytes",
+            headers={
+                "Cartesia-Version": api_version,
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+        )
+        resp.raise_for_status()
+        if not resp.content:
+            return None
+        return resp.content
+
+
 def preferred_tts_engine() -> str:
     if sarvam_tts_available():
         return "sarvam"
+    if cartesia_tts_available():
+        return "cartesia"
     if mesm_tts_available():
         return "mesm-tts"
     if piper_available():
@@ -414,18 +472,20 @@ async def synthesize_with_fallback_async(text: str) -> tuple[bytes | None, str, 
 async def synthesize_routed_async(text: str) -> tuple[bytes | None, str, bool, LangDetection]:
     """Primary: Sarvam Bulbul v4 Flash (Hindi, English & Hinglish).
 
-    Fallback on Sarvam error or missing key:
-    - Pure English (`en`): mesm-tts (~3.4 MB) -> Piper -> browser `speechSynthesis` (`en-IN`).
-    - Hinglish / Hindi (`hinglish` | `hi-latn` | `hi`): browser `speechSynthesis` (`en-IN` | `hi-IN`).
+    Fallback chain on Sarvam error or missing key:
+    1. Cartesia Sonic (Hindi & English)
+    2. For pure English (`en`): mesm-tts (~3.4 MB) -> Piper -> browser `speechSynthesis` (`en-IN`).
+    3. For Hinglish / Hindi (`hinglish` | `hi-latn` | `hi`): browser `speechSynthesis` (`en-IN` | `hi-IN`).
     """
     spoken = clean_text_for_speech(text)
     det = detect_language(spoken)
     if not spoken:
         return None, "browser", False, det
 
+    lang_code = "hi-IN" if det.lang in ("hi", "hi-latn", "hinglish") else "en-IN"
+
     # 1. Primary: Sarvam Bulbul v4 Flash
     if sarvam_tts_available():
-        lang_code = "hi-IN" if det.lang in ("hi", "hi-latn", "hinglish") else "en-IN"
         skey = _sarvam_cache_key(spoken, lang_code)
         cached = _cache_get(skey)
         if cached is not None:
@@ -437,9 +497,25 @@ async def synthesize_routed_async(text: str) -> tuple[bytes | None, str, bool, L
                 _cache_put(skey, (wav, "sarvam"))
                 return wav, "sarvam", False, det
         except Exception as exc:
-            logger.warning("Sarvam TTS failed, falling back: %s", exc)
+            logger.warning("Sarvam TTS failed, falling back to Cartesia: %s", exc)
 
-    # 2. Fallback
+    # 2. Secondary fallback: Cartesia Sonic
+    if cartesia_tts_available():
+        c_lang = "hi" if lang_code == "hi-IN" else "en"
+        ckey = _cartesia_cache_key(spoken, c_lang)
+        ccached = _cache_get(ckey)
+        if ccached is not None:
+            logger.info("TTS cache HIT (cartesia, bytes=%d)", len(ccached[0]))
+            return ccached[0], ccached[1], True, det
+        try:
+            wav = await asyncio.to_thread(synthesize_cartesia_wav, spoken, language_code=c_lang)
+            if wav:
+                _cache_put(ckey, (wav, "cartesia"))
+                return wav, "cartesia", False, det
+        except Exception as exc:
+            logger.warning("Cartesia TTS failed, falling back: %s", exc)
+
+    # 3. Local / Browser fallback
     if not det.use_english_local_tts:
         logger.info("TTS fallback to browser (%s, lang=%s, conf=%.2f)", det.tts_locale, det.lang, det.confidence)
         return None, "browser", False, det

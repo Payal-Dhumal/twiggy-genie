@@ -60,19 +60,31 @@ async def test_tts_routed_prefers_sarvam_and_falls_back_cleanly(monkeypatch):
         assert det.lang in ("hinglish", "hi-latn")
         mock_sarvam.assert_called()
 
-    # 2. When Sarvam TTS FAILS on Hinglish, falls back to browser speechSynthesis
+    # 2. When Sarvam TTS FAILS and Cartesia is configured, falls back to Cartesia
+    monkeypatch.setenv("CARTESIA_API_KEY", "test-cartesia-key")
     with patch.object(tts, "synthesize_sarvam_wav", side_effect=RuntimeError("sarvam down")):
-        with patch.object(tts, "synthesize_with_fallback_async") as mock_eng:
-            wav, engine, hit, det = await tts.synthesize_routed_async("Bilkul, main paneer dosa search kar rahi hoon!")
-            assert wav is None
-            assert engine == "browser"
+        with patch.object(tts, "synthesize_cartesia_wav", return_value=b"RIFF_CARTESIA") as mock_cart:
+            wav, engine, hit, det = await tts.synthesize_routed_async("Chaliye spicy dosa dekhte hain!")
+            assert wav == b"RIFF_CARTESIA"
+            assert engine == "cartesia"
             assert hit is False
-            assert det.lang in ("hinglish", "hi-latn")
-            mock_eng.assert_not_called()
+            mock_cart.assert_called_once()
 
-    # 3. When Sarvam TTS is disabled/unavailable on pure English, falls back to mesm-tts
+    # 3. When both Sarvam and Cartesia FAIL on Hinglish, falls back to browser speechSynthesis
+    with patch.object(tts, "synthesize_sarvam_wav", side_effect=RuntimeError("sarvam down")):
+        with patch.object(tts, "synthesize_cartesia_wav", side_effect=RuntimeError("cartesia down")):
+            with patch.object(tts, "synthesize_with_fallback_async") as mock_eng:
+                wav, engine, hit, det = await tts.synthesize_routed_async("Bilkul, main paneer dosa search kar rahi hoon!")
+                assert wav is None
+                assert engine == "browser"
+                assert hit is False
+                assert det.lang in ("hinglish", "hi-latn")
+                mock_eng.assert_not_called()
+
+    # 4. When neither Sarvam nor Cartesia is configured on pure English, falls back to mesm-tts
     monkeypatch.delenv("SARVAM_API_KEY", raising=False)
     monkeypatch.delenv("TTS_PROVIDER", raising=False)
+    monkeypatch.delenv("CARTESIA_API_KEY", raising=False)
     with patch.object(tts, "synthesize_with_fallback_async", return_value=(b"RIFF", "mesm-tts", False)) as mock_eng:
         wav, engine, hit, det = await tts.synthesize_routed_async("Your order preview is ready to confirm.")
         assert wav == b"RIFF"
@@ -122,7 +134,7 @@ def test_voice_status_reports_provider_and_lang_detector(monkeypatch):
     assert data["stt_provider"] == "sarvam"
     assert data["stt_model"] == "saaras:v4"
     assert data["stt_mode"] == "codemix"
-    assert data["tts_fallback"] == "browser"
+    assert data["tts_fallback"] in ("browser", "cartesia -> browser")
     assert data["lang_detector"] == "heuristic-hinglish-v1"
 
 
