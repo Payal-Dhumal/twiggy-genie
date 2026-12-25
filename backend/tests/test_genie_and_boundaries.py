@@ -426,6 +426,68 @@ def test_eval_scorer_flags_same_turn_preview_and_order():
 
 
 @pytest.mark.asyncio
+async def test_genie_asks_payment_method_then_places_on_choice(db, test_db_url):
+    """'place my order' previews & asks payment method (0 orders); choosing 'UPI' next turn places it (1 order)."""
+    user, token = create_eval_user_and_token(db, diet="veg", allergens=[], city="Bengaluru")
+    safe_dish = db.execute(
+        select(Dish)
+        .join(Restaurant, Dish.restaurant_id == Restaurant.id)
+        .where(
+            Restaurant.city == "Bengaluru",
+            Restaurant.is_open.is_(True),
+            Restaurant.open_hours == "10:00-23:00",
+            Dish.veg_type == "veg",
+            Dish.price < 400,
+        )
+        .limit(1)
+    ).scalar_one()
+
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        mcp_client = MCPToolClient(
+            mcp_url="http://localhost:8000/mcp",
+            bearer_token=token,
+            transport=httpx.ASGITransport(app=app),
+        )
+        assert (await mcp_client.call_tool("add_to_cart", {"dish_id": safe_dish.id, "quantity": 1}))["ok"]
+
+        ev1 = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message="place my order",
+                conversation_id=None,
+                mcp_client=mcp_client,
+                llm_client=ScriptedFakeLLM([]),
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        conv_id = next(p["conversation_id"] for e, p in ev1 if e == "done")
+        assert any(e == "preview" and p.get("confirmation_id") for e, p in ev1)
+        assert not any(e == "order_status" for e, _ in ev1)
+        text1 = "".join(p["text"] for e, p in ev1 if e == "token").lower()
+        assert "cash on delivery" in text1 and "upi" in text1 and "card" in text1
+
+        ev2 = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message="UPI",
+                conversation_id=conv_id,
+                mcp_client=mcp_client,
+                llm_client=ScriptedFakeLLM([]),
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        assert any(e == "order_status" for e, _ in ev2)
+        text2 = "".join(p["text"] for e, p in ev2 if e == "token")
+        assert "Order placed!" in text2
+        assert "UPI" in text2
+
+
+@pytest.mark.asyncio
 async def test_genie_long_and_short_term_memory(db, test_db_url):
     """Long-term preferences persist across chats; short-term summary captures older turns."""
     from backend.app.genie.memory import (

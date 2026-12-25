@@ -406,18 +406,39 @@ async def run_genie_turn(
         yield _finish_assistant(reply)
         return
 
-    # 2a. If a preview from an EARLIER turn is pending and the WHOLE message is a clear yes (or Confirm button clicked)
+    # 2a. If a preview from an EARLIER turn is pending:
+    #     - Confirm button or unambiguous yes places the order.
+    #     - If waiting for payment method, choosing COD/UPI/Card confirms and places it directly
+    #       (still keeping preview & place in separate turns — no card/UPI numbers collected).
     if conv.pending_confirmation_id and (confirm_button or is_clear_yes(message)):
         async for ev in _place_pending_order():
             yield ev
         return
+
+    if conv.pending_confirmation_id and conv.payment_stage == "awaiting_method":
+        chosen_method = detect_payment_method(message)
+        if chosen_method:
+            payment_labels = {
+                "cod": "Cash on Delivery",
+                "upi": "UPI",
+                "card": "Card",
+            }
+            chosen_label = payment_labels.get(chosen_method, "Cash on Delivery")
+            conv.payment_method = chosen_method
+            conv.payment_summary = chosen_label
+            conv.payment_stage = None
+            db.commit()
+            async for ev in _place_pending_order(chosen_label):
+                yield ev
+            return
 
     async def _preview_only_and_ask_confirm(
         *,
         use_existing_pending: bool = False,
     ) -> AsyncIterator[str]:
         nonlocal tool_call_count
-        method = detect_payment_method(message) or conv.payment_method or "cod"
+        explicit_method = detect_payment_method(message)
+        method = explicit_method or conv.payment_method or "cod"
         payment_labels = {
             "cod": "Cash on Delivery",
             "upi": "UPI",
@@ -444,25 +465,34 @@ async def run_genie_turn(
             conv.pending_total = int(prev_data["total"])
             conv.pending_needs_high_value_ack = bool(prev_data.get("needs_high_value_ack", False))
             conv.pending_high_value_confirmed_once = False
-            conv.payment_method = method
-            conv.payment_summary = pay_label
-            conv.payment_stage = None
+            conv.payment_method = method if explicit_method else None
+            conv.payment_summary = pay_label if explicit_method else None
+            conv.payment_stage = None if explicit_method else "awaiting_method"
             db.commit()
             yield _sse("preview", prev_data)
-            summary_intro = (
-                f"Ready to place your order from {prev_data['restaurant_name']} for ₹{prev_data['total']} "
-                f"(ETA {prev_data['eta_minutes']} min) with {pay_label} selected. "
-            )
+            if explicit_method:
+                reply = (
+                    f"Ready to place your order from {prev_data['restaurant_name']} for ₹{prev_data['total']} "
+                    f"(ETA {prev_data['eta_minutes']} min) with {pay_label} selected. Reply yes or tap Confirm."
+                )
+            else:
+                reply = (
+                    f"Ready to place your order from {prev_data['restaurant_name']} for ₹{prev_data['total']} "
+                    f"(ETA {prev_data['eta_minutes']} min). Which payment method would you like: Cash on Delivery, UPI, or Card?"
+                )
         else:
-            conv.payment_method = method
-            conv.payment_summary = pay_label
-            conv.payment_stage = None
+            conv.payment_method = method if explicit_method else None
+            conv.payment_summary = pay_label if explicit_method else None
+            conv.payment_stage = None if explicit_method else "awaiting_method"
             db.commit()
-            summary_intro = (
-                f"Your order for ₹{conv.pending_total} is ready with {pay_label} selected. "
-            )
+            if explicit_method:
+                reply = f"Your order for ₹{conv.pending_total} is ready with {pay_label} selected. Reply yes or tap Confirm."
+            else:
+                reply = (
+                    f"Your order for ₹{conv.pending_total} is ready. "
+                    "Which payment method would you like: Cash on Delivery, UPI, or Card?"
+                )
 
-        reply = f"{summary_intro}Reply yes or tap Confirm."
         yield _sse("token", {"text": reply})
         yield _finish_assistant(reply)
 
