@@ -39,6 +39,23 @@ _DEFAULT_PROMPT = (
     "Twiggy food ordering: dosa, biryani, paneer, masala, chaat, idli, paratha, "
     "moongfali, peanut, dairy, doodh, gluten, soy, kaju, jain, veg, spicy, COD, UPI, haan, nahi."
 )
+_DEFAULT_KEYTERMS = [
+    "Genie", "dosa", "biryani", "paneer", "masala", "chaat", "idli", "paratha",
+    "rasmalai", "moongfali", "peanut", "dairy", "doodh", "gluten", "soy", "kaju",
+    "jain", "veg", "non-veg", "spicy", "sweet", "COD", "UPI", "haan", "nahi",
+]
+_sarvam_client: Any | None = None
+_sarvam_client_key: str = ""
+
+
+def _get_sarvam_client(api_key: str) -> Any:
+    global _sarvam_client, _sarvam_client_key
+    if _sarvam_client is None or _sarvam_client_key != api_key:
+        from sarvamai import SarvamAI
+
+        _sarvam_client = SarvamAI(api_subscription_key=api_key)
+        _sarvam_client_key = api_key
+    return _sarvam_client
 
 
 def _pcm16_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
@@ -79,7 +96,36 @@ def get_whisper_model() -> Any:
 
 
 def get_stt_provider() -> str:
-    return os.getenv("STT_PROVIDER", "local").strip().lower() or "local"
+    env_p = os.getenv("STT_PROVIDER", "").strip().lower()
+    if env_p:
+        return env_p
+    if os.getenv("SARVAM_API_KEY", "").strip():
+        return "sarvam"
+    return "local"
+
+
+def get_sarvam_stt_model() -> str:
+    return os.getenv("SARVAM_STT_MODEL", "saaras:v4").strip() or "saaras:v4"
+
+
+def get_sarvam_stt_mode() -> str:
+    return os.getenv("SARVAM_STT_MODE", "codemix").strip() or "codemix"
+
+
+def _transcribe_sarvam(wav_bytes: bytes, api_key: str, *, mode: str | None = None) -> str:
+    """Sarvam Saaras v4 STT (`mode=codemix` handles Hindi, English, and Hinglish seamlessly)."""
+    model = get_sarvam_stt_model()
+    use_mode = mode or get_sarvam_stt_mode()
+    client = _get_sarvam_client(api_key)
+    resp = client.speech_to_text.transcribe(
+        file=("utterance.wav", wav_bytes, "audio/wav"),
+        model=model,
+        language_code="unknown",
+        mode=use_mode,
+        keyterms=_DEFAULT_KEYTERMS,
+    )
+    text = str(getattr(resp, "transcript", "") or "").strip()
+    return _sanitize_transcript(text)
 
 
 def stt_available() -> bool:
@@ -94,22 +140,6 @@ def stt_available() -> bool:
         return True
     except ImportError:
         return False
-
-
-def _transcribe_sarvam(wav_bytes: bytes, api_key: str, *, mode: str = "translit") -> str:
-    """Sarvam Saaras STT (`mode=translit` yields Romanized Hinglish for Latin constraint rules)."""
-    url = os.getenv("SARVAM_STT_URL", "https://api.sarvam.ai/speech-to-text").strip()
-    model = os.getenv("SARVAM_STT_MODEL", "saaras:v3").strip()
-    with httpx.Client(timeout=8.0) as client:
-        resp = client.post(
-            url,
-            headers={"api-subscription-key": api_key},
-            files={"file": ("utterance.wav", wav_bytes, "audio/wav")},
-            data={"model": model, "mode": mode},
-        )
-        resp.raise_for_status()
-        data = resp.json() or {}
-        return str(data.get("transcript") or data.get("text") or "").strip()
 
 
 def _transcribe_groq(wav_bytes: bytes, api_key: str, *, prompt: str = _DEFAULT_PROMPT) -> str:

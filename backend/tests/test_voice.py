@@ -55,7 +55,7 @@ def test_voice_status_and_ws_controls(test_db_url):
         assert st.status_code == 200
         body = st.json()
         assert "stt_engine" in body
-        assert body["tts_engine"] in ("mesm-tts", "piper", "browser")
+        assert body["tts_engine"] in ("sarvam", "mesm-tts", "piper", "browser")
 
         # Unauthenticated WebSocket rejected with 4401
         try:

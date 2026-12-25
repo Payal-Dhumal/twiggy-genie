@@ -95,11 +95,17 @@ async def speak_text(payload: SpeakRequest, _user=Depends(get_current_user)):
 
 @router.get("/status")
 def voice_status():
+    stt_prov = stt.get_stt_provider()
     return {
-        "stt_provider": stt.get_stt_provider(),
-        "stt_engine": "faster-whisper" if stt.stt_available() else "unavailable",
-        "stt_model": stt._model_name,
+        "stt_provider": stt_prov,
+        "stt_engine": "sarvam" if stt_prov == "sarvam" and stt.stt_available() else ("faster-whisper" if stt.stt_available() else "unavailable"),
+        "stt_model": stt.get_sarvam_stt_model() if stt_prov == "sarvam" else stt._model_name,
+        "stt_mode": stt.get_sarvam_stt_mode() if stt_prov == "sarvam" else None,
+        "stt_fallback": f"faster-whisper ({stt._model_name})",
         "tts_engine": tts.preferred_tts_engine(),
+        "tts_model": tts.get_sarvam_tts_model() if tts.sarvam_tts_available() else None,
+        "tts_speaker": tts.get_sarvam_tts_speaker() if tts.sarvam_tts_available() else None,
+        "tts_fallback": "browser",
         "lang_detector": "heuristic-hinglish-v1",
         "piper_voice_path": str(tts.get_piper_voice_path()),
         "piper_model_present": tts.get_piper_voice_path().exists(),

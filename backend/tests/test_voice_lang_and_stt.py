@@ -48,15 +48,31 @@ def test_lang_detect_classifications_and_speed():
 
 
 @pytest.mark.asyncio
-async def test_tts_routed_skips_english_local_for_hinglish():
-    with patch.object(tts, "synthesize_with_fallback_async") as mock_eng:
+async def test_tts_routed_prefers_sarvam_and_falls_back_cleanly(monkeypatch):
+    # 1. When Sarvam TTS is available, it is PRIMARY for both English and Hinglish
+    monkeypatch.setenv("SARVAM_API_KEY", "test-sarvam-key")
+    monkeypatch.setenv("TTS_PROVIDER", "sarvam")
+    with patch.object(tts, "synthesize_sarvam_wav", return_value=b"RIFF_SARVAM") as mock_sarvam:
         wav, engine, hit, det = await tts.synthesize_routed_async("Haan, aapka order ready hai bhai!")
-        assert wav is None
-        assert engine == "browser"
+        assert wav == b"RIFF_SARVAM"
+        assert engine == "sarvam"
         assert hit is False
         assert det.lang in ("hinglish", "hi-latn")
-        mock_eng.assert_not_called()
+        mock_sarvam.assert_called()
 
+    # 2. When Sarvam TTS FAILS on Hinglish, falls back to browser speechSynthesis
+    with patch.object(tts, "synthesize_sarvam_wav", side_effect=RuntimeError("sarvam down")):
+        with patch.object(tts, "synthesize_with_fallback_async") as mock_eng:
+            wav, engine, hit, det = await tts.synthesize_routed_async("Bilkul, main paneer dosa search kar rahi hoon!")
+            assert wav is None
+            assert engine == "browser"
+            assert hit is False
+            assert det.lang in ("hinglish", "hi-latn")
+            mock_eng.assert_not_called()
+
+    # 3. When Sarvam TTS is disabled/unavailable on pure English, falls back to mesm-tts
+    monkeypatch.delenv("SARVAM_API_KEY", raising=False)
+    monkeypatch.delenv("TTS_PROVIDER", raising=False)
     with patch.object(tts, "synthesize_with_fallback_async", return_value=(b"RIFF", "mesm-tts", False)) as mock_eng:
         wav, engine, hit, det = await tts.synthesize_routed_async("Your order preview is ready to confirm.")
         assert wav == b"RIFF"
@@ -98,11 +114,15 @@ def test_stt_provider_sarvam_and_groq_with_local_fallback(monkeypatch):
 
 def test_voice_status_reports_provider_and_lang_detector(monkeypatch):
     monkeypatch.setenv("STT_PROVIDER", "sarvam")
+    monkeypatch.setenv("SARVAM_API_KEY", "test-sarvam-key")
     client = TestClient(create_app())
     r = client.get("/api/voice/status")
     assert r.status_code == 200
     data = r.json()
     assert data["stt_provider"] == "sarvam"
+    assert data["stt_model"] == "saaras:v4"
+    assert data["stt_mode"] == "codemix"
+    assert data["tts_fallback"] == "browser"
     assert data["lang_detector"] == "heuristic-hinglish-v1"
 
 

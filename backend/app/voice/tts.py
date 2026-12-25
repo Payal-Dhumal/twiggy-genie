@@ -11,6 +11,7 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import importlib.util
 import io
@@ -249,7 +250,78 @@ def synthesize_wav(text: str) -> bytes | None:
     return buf.getvalue()
 
 
+_sarvam_tts_lock = threading.Lock()
+_sarvam_tts_client: Any | None = None
+_sarvam_tts_key: str = ""
+
+
+def sarvam_tts_available() -> bool:
+    provider = os.getenv("TTS_PROVIDER", "").strip().lower()
+    if provider and provider != "sarvam":
+        return False
+    if not os.getenv("SARVAM_API_KEY", "").strip():
+        return False
+    try:
+        import sarvamai  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def get_sarvam_tts_model() -> str:
+    return os.getenv("SARVAM_TTS_MODEL", "bulbul:v4-flash").strip() or "bulbul:v4-flash"
+
+
+def get_sarvam_tts_speaker() -> str:
+    return os.getenv("SARVAM_TTS_SPEAKER", "simran_enhi_companion").strip() or "simran_enhi_companion"
+
+
+def _get_sarvam_tts_client(api_key: str) -> Any:
+    global _sarvam_tts_client, _sarvam_tts_key
+    with _sarvam_tts_lock:
+        if _sarvam_tts_client is None or _sarvam_tts_key != api_key:
+            from sarvamai import SarvamAI
+
+            _sarvam_tts_client = SarvamAI(api_subscription_key=api_key)
+            _sarvam_tts_key = api_key
+        return _sarvam_tts_client
+
+
+def _sarvam_cache_key(spoken: str, language_code: str) -> str:
+    return hashlib.sha256(
+        f"sarvam:{get_sarvam_tts_model()}:{get_sarvam_tts_speaker()}:{language_code}:{spoken}".encode("utf-8")
+    ).hexdigest()
+
+
+def synthesize_sarvam_wav(text: str, *, language_code: str = "en-IN") -> bytes | None:
+    """Synthesize speech using Sarvam Bulbul v4 Flash (primary for Hindi, English & Hinglish)."""
+    api_key = os.getenv("SARVAM_API_KEY", "").strip()
+    if not api_key:
+        return None
+    spoken = clean_text_for_speech(text)
+    if not spoken:
+        return None
+    client = _get_sarvam_tts_client(api_key)
+    model = get_sarvam_tts_model()
+    speaker = get_sarvam_tts_speaker()
+    resp = client.text_to_speech.convert(
+        text=spoken,
+        language_code=language_code,
+        model=model,
+        speaker=speaker,
+        output_audio_codec="wav",
+        enable_preprocessing=True,
+    )
+    audios = getattr(resp, "audios", None) or []
+    if not audios:
+        return None
+    return base64.b64decode(audios[0])
+
+
 def preferred_tts_engine() -> str:
+    if sarvam_tts_available():
+        return "sarvam"
     if mesm_tts_available():
         return "mesm-tts"
     if piper_available():
@@ -340,19 +412,36 @@ async def synthesize_with_fallback_async(text: str) -> tuple[bytes | None, str, 
 
 
 async def synthesize_routed_async(text: str) -> tuple[bytes | None, str, bool, LangDetection]:
-    """Language-aware TTS routing:
+    """Primary: Sarvam Bulbul v4 Flash (Hindi, English & Hinglish).
 
-    - Pure English (`en`): local mesm-tts (~3.4 MB, ~64 ms) -> Piper -> browser (`en-IN`).
-    - Hinglish / Hindi (`hinglish` | `hi-latn` | `hi`): skip English-only local engines
-      and route straight to zero-latency browser `speechSynthesis` with the right locale
-      (`en-IN` for Roman Hinglish, `hi-IN` for Devanagari/Hindi).
+    Fallback on Sarvam error or missing key:
+    - Pure English (`en`): mesm-tts (~3.4 MB) -> Piper -> browser `speechSynthesis` (`en-IN`).
+    - Hinglish / Hindi (`hinglish` | `hi-latn` | `hi`): browser `speechSynthesis` (`en-IN` | `hi-IN`).
     """
     spoken = clean_text_for_speech(text)
     det = detect_language(spoken)
     if not spoken:
         return None, "browser", False, det
+
+    # 1. Primary: Sarvam Bulbul v4 Flash
+    if sarvam_tts_available():
+        lang_code = "hi-IN" if det.lang in ("hi", "hi-latn", "hinglish") else "en-IN"
+        skey = _sarvam_cache_key(spoken, lang_code)
+        cached = _cache_get(skey)
+        if cached is not None:
+            logger.info("TTS cache HIT (sarvam, bytes=%d)", len(cached[0]))
+            return cached[0], cached[1], True, det
+        try:
+            wav = await asyncio.to_thread(synthesize_sarvam_wav, spoken, language_code=lang_code)
+            if wav:
+                _cache_put(skey, (wav, "sarvam"))
+                return wav, "sarvam", False, det
+        except Exception as exc:
+            logger.warning("Sarvam TTS failed, falling back: %s", exc)
+
+    # 2. Fallback
     if not det.use_english_local_tts:
-        logger.info("TTS routed to browser (%s, lang=%s, conf=%.2f)", det.tts_locale, det.lang, det.confidence)
+        logger.info("TTS fallback to browser (%s, lang=%s, conf=%.2f)", det.tts_locale, det.lang, det.confidence)
         return None, "browser", False, det
     wav, engine, cache_hit = await synthesize_with_fallback_async(spoken)
     return wav, engine, cache_hit, det
