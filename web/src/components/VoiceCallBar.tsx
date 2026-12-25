@@ -245,6 +245,10 @@ export function VoiceCallBar({
 
   useEffect(() => {
     closedRef.current = false;
+    // Warm up browser voice list immediately so the female greeting picks the best voice
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.getVoices();
+    }
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const qs = conversationId ? `?conversation_id=${encodeURIComponent(conversationId)}` : "";
     const ws = new WebSocket(`${protocol}//${window.location.host}/api/voice/ws${qs}`);
@@ -365,7 +369,9 @@ export function VoiceCallBar({
             setState("speaking");
             flushPendingEvents();
             cancelBrowserSpeechRef.current = speakBrowserChunked(String(msg.text), {
-              rate: 1.05,
+              rate: 0.96,
+              pitch: 1.06,
+              locale: typeof msg.locale === "string" && msg.locale ? msg.locale : "en-IN",
               cancelledRef: speechCancelledRef,
               onDone: () => {
                 cancelBrowserSpeechRef.current = null;

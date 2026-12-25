@@ -246,7 +246,23 @@ async def voice_ws(websocket: WebSocket):
             "conversation_id": conversation_id,
         }
     )
-    await send_json({"type": "status", "state": "listening"})
+
+    # Greet the user immediately in a warm female Hinglish voice as soon as the call connects
+    greeting = "Hi! Main Genie hoon. Batao, aaj kya khane ka mann hai?"
+    turn_locked = True
+    await send_json({"type": "genie_event", "event": "token", "data": {"text": greeting}})
+    await send_json({"type": "genie_event", "event": "done", "data": {"conversation_id": conversation_id}})
+    await send_json(
+        {
+            "type": "tts_start",
+            "engine": "browser",
+            "lang": "hinglish",
+            "locale": "en-IN",
+            "text": greeting,
+        }
+    )
+    await send_json({"type": "tts_end"})
+    await send_json({"type": "status", "state": "speaking"})
 
     try:
         while True:

@@ -70,8 +70,18 @@ def test_voice_status_and_ws_controls(test_db_url):
             ready = ws.receive_json()
             assert ready["type"] == "ready"
             assert "tts" not in ready  # UI no longer receives technical TTS engine labels in ready
-            status1 = ws.receive_json()
-            assert status1 == {"type": "status", "state": "listening"}
+
+            greet_token = ws.receive_json()
+            assert greet_token["type"] == "genie_event" and greet_token["event"] == "token"
+            assert "genie" in greet_token["data"]["text"].lower()
+            greet_done = ws.receive_json()
+            assert greet_done["type"] == "genie_event" and greet_done["event"] == "done"
+            greet_tts = ws.receive_json()
+            assert greet_tts["type"] == "tts_start"
+            assert greet_tts["lang"] == "hinglish"
+            assert greet_tts["locale"] == "en-IN"
+            assert ws.receive_json()["type"] == "tts_end"
+            assert ws.receive_json() == {"type": "status", "state": "speaking"}
 
             ws.send_json({"type": "tts_playback_done"})
             assert ws.receive_json() == {"type": "status", "state": "listening"}
