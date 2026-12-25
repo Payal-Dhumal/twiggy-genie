@@ -247,25 +247,43 @@ async def voice_ws(websocket: WebSocket):
         }
     )
 
-    # Greet the user immediately in English using the local female voice (mesm-tts heart -> browser en-IN fallback)
-    greeting = "Hi! I'm Genie. What would you like to eat today?"
-    turn_locked = True
-    greet_wav, greet_engine, _cache_hit, greet_det = await tts.synthesize_routed_async(greeting)
-    await send_json({"type": "genie_event", "event": "token", "data": {"text": greeting}})
-    await send_json({"type": "genie_event", "event": "done", "data": {"conversation_id": conversation_id}})
-    await send_json(
-        {
-            "type": "tts_start",
-            "engine": greet_engine,
-            "lang": greet_det.lang,
-            "locale": greet_det.tts_locale,
-            "text": greeting,
-        }
-    )
-    if greet_wav:
-        await send_bytes(greet_wav)
-    await send_json({"type": "tts_end"})
-    await send_json({"type": "status", "state": "speaking"})
+    # ONLY greet on a brand-new conversation (never on reconnect or existing conversation_id)
+    has_existing_history = False
+    if conversation_id:
+        from sqlalchemy import select
+        from backend.app.genie.models import GenieMessage
+
+        with SessionLocal() as db:
+            has_existing_history = (
+                db.execute(
+                    select(GenieMessage.id)
+                    .where(GenieMessage.conversation_id == conversation_id)
+                    .limit(1)
+                ).first()
+                is not None
+            )
+
+    if not conversation_id and not has_existing_history:
+        greeting = "Hi! I'm Genie. What would you like to eat today?"
+        turn_locked = True
+        greet_wav, greet_engine, _cache_hit, greet_det = await tts.synthesize_routed_async(greeting)
+        await send_json({"type": "genie_event", "event": "token", "data": {"text": greeting}})
+        await send_json({"type": "genie_event", "event": "done", "data": {"conversation_id": conversation_id}})
+        await send_json(
+            {
+                "type": "tts_start",
+                "engine": greet_engine,
+                "lang": greet_det.lang,
+                "locale": greet_det.tts_locale,
+                "text": greeting,
+            }
+        )
+        if greet_wav:
+            await send_bytes(greet_wav)
+        await send_json({"type": "tts_end"})
+        await send_json({"type": "status", "state": "speaking"})
+    else:
+        await send_json({"type": "status", "state": "listening"})
 
     try:
         while True:

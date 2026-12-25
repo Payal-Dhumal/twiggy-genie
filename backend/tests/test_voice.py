@@ -96,3 +96,10 @@ def test_voice_status_and_ws_controls(test_db_url):
             assert ws.receive_json() == {"type": "status", "state": "listening"}
 
             ws.send_json({"type": "end"})
+
+        # Reconnecting with an existing conversation_id MUST NOT repeat the greeting
+        with client.websocket_connect(f"/api/voice/ws?token={token}&conversation_id=existing-conv-1") as ws2:
+            ready2 = ws2.receive_json()
+            assert ready2["type"] == "ready"
+            assert ws2.receive_json() == {"type": "status", "state": "listening"}
+            ws2.send_json({"type": "end"})

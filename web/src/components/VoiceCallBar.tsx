@@ -254,6 +254,8 @@ export function VoiceCallBar({
     cbRef.current.onEnd();
   }, [cleanup]);
 
+  const initialConvIdRef = useRef<string | null>(conversationId);
+
   useEffect(() => {
     closedRef.current = false;
     // Warm up browser voice list immediately so the female greeting picks the best voice
@@ -261,7 +263,8 @@ export function VoiceCallBar({
       window.speechSynthesis.getVoices();
     }
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const qs = conversationId ? `?conversation_id=${encodeURIComponent(conversationId)}` : "";
+    const startConvId = initialConvIdRef.current;
+    const qs = startConvId ? `?conversation_id=${encodeURIComponent(startConvId)}` : "";
     const ws = new WebSocket(`${protocol}//${window.location.host}/api/voice/ws${qs}`);
     ws.binaryType = "arraybuffer";
     wsRef.current = ws;
@@ -527,9 +530,9 @@ export function VoiceCallBar({
     return () => {
       cleanup();
     };
-    // Only re-open the WebSocket if the conversation ID changes
+    // Keep the live call WebSocket open across the first turn (when conversationId transitions null -> id)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conversationId]);
+  }, []);
 
   return (
     <div className="px-4 py-2.5 bg-gradient-to-r from-twiggy-600 to-orange-500 text-white flex flex-wrap items-center justify-between gap-2 shadow-sm">

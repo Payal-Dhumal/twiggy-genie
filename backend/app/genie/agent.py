@@ -521,22 +521,18 @@ async def run_genie_turn(
     # 4. Hand-written tool-calling loop (max 8 tool calls)
     for _step in range(MAX_TOOL_CALLS + 1):
         t_llm = time.monotonic()
+        step_chunks: list[str] = []
         try:
             resp: LLMResponse | None = None
             stream_fn = getattr(llm, "stream_complete", None)
             if callable(stream_fn):
-                step_streamed = False
                 async for item in stream_fn(llm_messages, openai_tools):
                     if isinstance(item, str):
-                        step_streamed = True
-                        streamed_any_text = True
-                        yield _sse("token", {"text": item})
+                        step_chunks.append(item)
                     else:
                         resp = item
                 if resp is None:
-                    resp = LLMResponse(content="")
-                if step_streamed and resp.tool_calls:
-                    streamed_any_text = False
+                    resp = LLMResponse(content="".join(step_chunks))
             else:
                 resp = await llm.complete(llm_messages, openai_tools)
         except Exception as exc:
@@ -549,7 +545,12 @@ async def run_genie_turn(
         total_output_tokens += resp.output_tokens
 
         if not resp.tool_calls:
-            final_text = resp.content or ""
+            final_text = resp.content or "".join(step_chunks)
+            # Only emit streamed chunks for the FINAL non-tool step (never concatenate intermediate steps)
+            if step_chunks:
+                streamed_any_text = True
+                for piece in step_chunks:
+                    yield _sse("token", {"text": piece})
             break
 
         # Append assistant message with tool calls (preserve extra_content such as Gemini thought_signature)

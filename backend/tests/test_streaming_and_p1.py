@@ -239,3 +239,47 @@ def test_eval_token_rate_limit_uses_forwarded_ip():
         client=SimpleNamespace(host="198.51.100.5"),
     )
     assert get_client_ip(req_direct) == "198.51.100.5"
+
+
+@pytest.mark.asyncio
+async def test_intermediate_streamed_text_never_concatenated_with_final_response(db, test_db_url):
+    """If step 1 streams text before calling a tool, it MUST NOT be concatenated with the final reply."""
+    class _TwoStepStreamLLM:
+        def __init__(self):
+            self.step = 0
+
+        async def stream_complete(self, messages, tools):
+            self.step += 1
+            if self.step == 1:
+                yield "Thinking aloud before tool call! "
+                yield LLMResponse(
+                    content="Thinking aloud before tool call! ",
+                    tool_calls=[ToolCall(id="c1", name="search_restaurants", arguments={"cuisine": "Desserts"})],
+                )
+            else:
+                yield "Here are some sweet dishes for you."
+                yield LLMResponse(content="Here are some sweet dishes for you.")
+
+    user, token = create_eval_user_and_token(db, diet="veg", allergens=[], city="Bengaluru")
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        mcp_client = MCPToolClient(
+            mcp_url="http://localhost:8000/mcp",
+            bearer_token=token,
+            transport=httpx.ASGITransport(app=app),
+        )
+        events = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message="I want to eat something sweet",
+                conversation_id=None,
+                mcp_client=mcp_client,
+                llm_client=_TwoStepStreamLLM(),
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        final_tokens = "".join(p["text"] for e, p in events if e == "token")
+        assert final_tokens == "Here are some sweet dishes for you."
+        assert "Thinking aloud" not in final_tokens
