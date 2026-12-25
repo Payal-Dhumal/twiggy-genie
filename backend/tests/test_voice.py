@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from fastapi.testclient import TestClient
 
 from backend.app.main import create_app
@@ -78,9 +80,13 @@ def test_voice_status_and_ws_controls(test_db_url):
             assert greet_done["type"] == "genie_event" and greet_done["event"] == "done"
             greet_tts = ws.receive_json()
             assert greet_tts["type"] == "tts_start"
-            assert greet_tts["lang"] == "hinglish"
+            assert greet_tts["lang"] == "en"
             assert greet_tts["locale"] == "en-IN"
-            assert ws.receive_json()["type"] == "tts_end"
+            next_msg = ws.receive()
+            if "bytes" in next_msg and next_msg["bytes"]:
+                assert ws.receive_json()["type"] == "tts_end"
+            else:
+                assert json.loads(next_msg["text"])["type"] == "tts_end"
             assert ws.receive_json() == {"type": "status", "state": "speaking"}
 
             ws.send_json({"type": "tts_playback_done"})

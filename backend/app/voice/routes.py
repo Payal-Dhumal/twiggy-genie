@@ -247,20 +247,23 @@ async def voice_ws(websocket: WebSocket):
         }
     )
 
-    # Greet the user immediately in a warm female Hinglish voice as soon as the call connects
-    greeting = "Hi! Main Genie hoon. Batao, aaj kya khane ka mann hai?"
+    # Greet the user immediately in English using the local female voice (mesm-tts heart -> browser en-IN fallback)
+    greeting = "Hi! I'm Genie. What would you like to eat today?"
     turn_locked = True
+    greet_wav, greet_engine, _cache_hit, greet_det = await tts.synthesize_routed_async(greeting)
     await send_json({"type": "genie_event", "event": "token", "data": {"text": greeting}})
     await send_json({"type": "genie_event", "event": "done", "data": {"conversation_id": conversation_id}})
     await send_json(
         {
             "type": "tts_start",
-            "engine": "browser",
-            "lang": "hinglish",
-            "locale": "en-IN",
+            "engine": greet_engine,
+            "lang": greet_det.lang,
+            "locale": greet_det.tts_locale,
             "text": greeting,
         }
     )
+    if greet_wav:
+        await send_bytes(greet_wav)
     await send_json({"type": "tts_end"})
     await send_json({"type": "status", "state": "speaking"})
 
