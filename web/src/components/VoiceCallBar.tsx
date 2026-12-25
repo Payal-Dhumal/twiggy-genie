@@ -17,11 +17,11 @@ interface VoiceCallBarProps {
 }
 
 const TARGET_SAMPLE_RATE = 16000;
-const BASE_SPEECH_RMS_THRESHOLD = 0.008;
-const MAX_SPEECH_RMS_THRESHOLD = 0.032;
-const MAX_NOISE_FLOOR = 0.012;
+const BASE_SPEECH_RMS_THRESHOLD = 0.006;
+const MAX_SPEECH_RMS_THRESHOLD = 0.028;
+const MAX_NOISE_FLOOR = 0.01;
 const SILENCE_MS_TO_END = 650;
-const MIN_SPEECH_MS = 180;
+const MIN_SPEECH_MS = 150;
 const MAX_UTTERANCE_MS = 8000;
 
 function downsampleToInt16(buffer: Float32Array, inputRate: number, targetRate: number): Int16Array {
@@ -66,6 +66,7 @@ export function VoiceCallBar({
   const [state, setState] = useState<VoiceCallState>("connecting");
   const [muted, setMuted] = useState(false);
   const [micActive, setMicActive] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
 
   // Store callbacks in refs so the WebSocket + AudioContext effect never tears down on parent re-renders
   const cbRef = useRef({
@@ -95,8 +96,11 @@ export function VoiceCallBar({
 
   const wsRef = useRef<WebSocket | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const zeroGainRef = useRef<GainNode | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const lastLevelUpdateRef = useRef(0);
   const currentAudioRef = useRef<HTMLAudioElement | null>(null);
   const currentObjectUrlRef = useRef<string | null>(null);
   const currentBufferSourceRef = useRef<AudioBufferSourceNode | null>(null);
@@ -451,6 +455,9 @@ export function VoiceCallBar({
         const processor = audioCtx.createScriptProcessor(2048, 1, 1);
         const zeroGain = audioCtx.createGain();
         zeroGain.gain.value = 0;
+        // Keep strong references in refs so Chrome never GCs the live audio graph
+        sourceNodeRef.current = source;
+        zeroGainRef.current = zeroGain;
         processorRef.current = processor;
 
         processor.onaudioprocess = (e) => {
@@ -464,6 +471,12 @@ export function VoiceCallBar({
           }
           const rms = Math.sqrt(sumSq / input.length);
           const now = performance.now();
+
+          // Update live mic level meter ~10 Hz so user sees mic input immediately
+          if (now - lastLevelUpdateRef.current > 100) {
+            lastLevelUpdateRef.current = now;
+            setMicLevel(Math.min(1, rms * 18));
+          }
 
           // Adaptive noise floor with upper cap so loud echo/bumps can never lock out speech
           if (!inSpeechRef.current) {
@@ -561,6 +574,18 @@ export function VoiceCallBar({
               ? "Connection error"
               : "Listening..."}
           </span>
+          {state === "listening" && !muted && (
+            <span
+              className="w-12 h-1.5 rounded-full bg-white/25 overflow-hidden inline-block"
+              aria-hidden="true"
+              title="Live microphone level"
+            >
+              <span
+                className="block h-full bg-emerald-300 transition-all duration-75"
+                style={{ width: `${Math.round(micLevel * 100)}%` }}
+              />
+            </span>
+          )}
         </div>
       </div>
 
