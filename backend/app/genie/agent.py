@@ -432,6 +432,13 @@ async def run_genie_turn(
                 yield ev
             return
 
+    # Seed trusted dish cache early so empty-cart recovery in fast-path can suggest last viewed dish
+    seen_dishes: dict[str, dict[str, Any]] = {}
+    for prev_m in conv.messages:
+        for tr in prev_m.tool_trace_json or []:
+            if isinstance(tr, dict) and tr.get("ok") and tr.get("name") in ("search_restaurants", "get_menu"):
+                _index_dishes_from_tool_result(str(tr["name"]), tr.get("result"), seen_dishes)
+
     async def _preview_only_and_ask_confirm(
         *,
         use_existing_pending: bool = False,
@@ -455,7 +462,14 @@ async def run_genie_turn(
             tool_trace.append({"name": "preview_order", "arguments": {}, "ok": prev_res["ok"], "result": payload})
             if not prev_res["ok"]:
                 err = prev_res.get("error") or {}
-                reply = err.get("message") or "Your cart is empty. Tell me what you'd like to eat first!"
+                if err.get("code") == "EMPTY_CART" and seen_dishes:
+                    recent_dish = next(reversed(seen_dishes.values()))
+                    reply = (
+                        f"Your cart is empty right now. Would you like me to add "
+                        f"{recent_dish['name']} from {recent_dish['restaurant']} first?"
+                    )
+                else:
+                    reply = err.get("message") or "Your cart is empty. Tell me what you'd like to eat first!"
                 yield _sse("token", {"text": reply})
                 yield _finish_assistant(reply)
                 return
@@ -533,12 +547,6 @@ async def run_genie_turn(
     for m in recent_msgs:
         llm_messages.append({"role": m.role, "content": m.content})
 
-    # Seed trusted dish cache from earlier tool results in this conversation
-    seen_dishes: dict[str, dict[str, Any]] = {}
-    for prev_m in conv.messages:
-        for tr in prev_m.tool_trace_json or []:
-            if isinstance(tr, dict) and tr.get("ok") and tr.get("name") in ("search_restaurants", "get_menu"):
-                _index_dishes_from_tool_result(str(tr["name"]), tr.get("result"), seen_dishes)
     last_search_dish_ids: list[str] = []
     present_options_called = False
 
@@ -680,6 +688,9 @@ async def run_genie_turn(
                 conv.pending_total = int(preview_data["total"])
                 conv.pending_needs_high_value_ack = bool(preview_data.get("needs_high_value_ack", False))
                 conv.pending_high_value_confirmed_once = False
+                conv.payment_method = None
+                conv.payment_summary = None
+                conv.payment_stage = "awaiting_method"
                 db.commit()
                 preview_shown_this_turn = True
                 yield _sse("preview", preview_data)

@@ -84,6 +84,22 @@ _AFFIRMATIVE_EXACT = {
     "pakka",
     "approved",
     "approve",
+    # Devanagari confirmations (Sarvam saaras:v4 codemix output)
+    "हाँ",
+    "हां",
+    "हा",
+    "हाँ जी",
+    "जी हाँ",
+    "कर दो",
+    "करदो",
+    "order कर दो",
+    "order करदो",
+    "ऑर्डर कर दो",
+    "ऑर्डर करदो",
+    "confirm कर दो",
+    "confirm करदो",
+    "तुम कर दो confirm order",
+    "पक्का",
 }
 
 _NEGATIVE_EXACT = {
@@ -101,6 +117,13 @@ _NEGATIVE_EXACT = {
     "nahin",
     "mat karo",
     "ruko",
+    # Devanagari negations
+    "नहीं",
+    "नही",
+    "मत करो",
+    "रुको",
+    "रद्द करो",
+    "cancel करो",
 }
 
 
@@ -164,7 +187,8 @@ def merge_allergens(existing: list[str] | None, new: list[str] | None) -> list[s
 
 
 def _normalize_confirm_text(text: str) -> str:
-    cleaned = re.sub(r"[^\w\s']", " ", text.strip().lower())
+    # Preserve Devanagari letters AND combining matras (\u0900-\u097F)
+    cleaned = re.sub(r"[^\w\s'\u0900-\u097F]", " ", text.strip().lower())
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
 
@@ -188,7 +212,7 @@ def is_clear_no(text: str) -> bool:
 
 
 _PLACE_ORDER_RE = re.compile(
-    r"\b("
+    r"(?:\b("
     r"place (?:my |the |this )?order|"
     r"place it|"
     r"just place it|"
@@ -202,14 +226,17 @@ _PLACE_ORDER_RE = re.compile(
     r"book (?:it|my order|the order)|"
     r"buy (?:it|now)|"
     r"finalize (?:my |the )?order|"
-    r"pay (?:now|and order)"
-    r")\b",
+    r"pay (?:now|and order)|"
+    r"order\s+kar\s*do|"
+    r"place\s+kar\s*do|"
+    r"confirm\s+kar\s*do"
+    r")\b|(?:order|ऑर्डर|place|confirm)\s*कर\s*दो)",
     re.I,
 )
 
-_UPI_METHOD_RE = re.compile(r"\b(upi|gpay|google pay|phonepe|paytm|bhim)\b", re.I)
-_CARD_METHOD_RE = re.compile(r"\b(card|debit|credit|visa|mastercard|rupay)\b", re.I)
-_COD_METHOD_RE = re.compile(r"\b(cod|cash|cash on delivery|pay on delivery)\b", re.I)
+_UPI_METHOD_RE = re.compile(r"(?:\b(upi|gpay|google pay|phonepe|paytm|bhim)\b|यूपीआई)", re.I)
+_CARD_METHOD_RE = re.compile(r"(?:\b(card|debit|credit|visa|mastercard|rupay)\b|कार्ड)", re.I)
+_COD_METHOD_RE = re.compile(r"(?:\b(cod|cash|cash on delivery|pay on delivery)\b|कैश(?:\s+ऑन\s+डिलीवरी)?)", re.I)
 _UPI_ID_RE = re.compile(r"\b([a-zA-Z0-9._-]{2,})@([a-zA-Z]{2,})\b")
 _LAST4_RE = re.compile(r"\b(\d{4})\b")
 _CARD_LAST4_STRICT_RE = re.compile(
@@ -219,7 +246,7 @@ _CARD_LAST4_STRICT_RE = re.compile(
 
 
 _NEGATED_PLACE_RE = re.compile(
-    r"\b(don'?t|do not|dont|not yet|hold on|wait|stop|cancel|never ?mind|mat|ruko|nahi|nahin)\b",
+    r"(?:\b(don'?t|do not|dont|not yet|hold on|wait|stop|cancel|never ?mind|mat|ruko|nahi|nahin)\b|नहीं|नही|मत|रुको)",
     re.I,
 )
 

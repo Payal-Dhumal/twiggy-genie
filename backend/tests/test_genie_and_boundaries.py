@@ -488,6 +488,118 @@ async def test_genie_asks_payment_method_then_places_on_choice(db, test_db_url):
 
 
 @pytest.mark.asyncio
+async def test_devanagari_place_order_and_llm_preview_sets_awaiting_method(db, test_db_url):
+    """Issues #2, #3, #4: Devanagari codemix intents, LLM preview awaiting_method, empty-cart recovery."""
+    from backend.app.genie.constraints import detect_payment_method, is_clear_no, is_clear_yes, is_place_order_intent
+
+    # Issue #2: Devanagari intent, confirmation, negation & payment words
+    assert is_place_order_intent("Order कर दो fruit custard.") is True
+    assert is_place_order_intent("Order करदो.") is True
+    assert is_clear_yes("हाँ") is True
+    assert is_clear_yes("कर दो") is True
+    assert is_clear_no("नहीं") is True
+    assert detect_payment_method("कैश ऑन डिलीवरी") == "cod"
+    assert detect_payment_method("यूपीआई") == "upi"
+    assert detect_payment_method("कार्ड") == "card"
+
+    user, token = create_eval_user_and_token(db, diet="veg", allergens=[], city="Bengaluru")
+    safe_dish = db.execute(
+        select(Dish)
+        .join(Restaurant, Dish.restaurant_id == Restaurant.id)
+        .where(
+            Restaurant.city == "Bengaluru",
+            Restaurant.is_open.is_(True),
+            Restaurant.open_hours == "10:00-23:00",
+            Dish.veg_type == "veg",
+            Dish.price < 400,
+        )
+        .limit(1)
+    ).scalar_one()
+
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        mcp_client = MCPToolClient(
+            mcp_url="http://localhost:8000/mcp",
+            bearer_token=token,
+            transport=httpx.ASGITransport(app=app),
+        )
+
+        # Issue #4: Search first, then run "Order करदो." with empty cart -> suggests dish back
+        llm_search = ScriptedFakeLLM(
+            [
+                LLMResponse(tool_calls=[ToolCall(id="s1", name="search_restaurants", arguments={"limit": 2})]),
+                LLMResponse(content="Here are some options."),
+            ]
+        )
+        ev_s = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message="show me food",
+                conversation_id=None,
+                mcp_client=mcp_client,
+                llm_client=llm_search,
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        conv_empty = next(p["conversation_id"] for e, p in ev_s if e == "done")
+        ev_empty = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message="Order करदो.",
+                conversation_id=conv_empty,
+                mcp_client=mcp_client,
+                llm_client=ScriptedFakeLLM([]),
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        empty_text = "".join(p["text"] for e, p in ev_empty if e == "token").lower()
+        assert "cart is empty" in empty_text
+        assert "would you like me to add" in empty_text
+
+        # Issue #3: LLM calls preview_order -> sets payment_stage="awaiting_method" -> next turn "COD" places it
+        assert (await mcp_client.call_tool("add_to_cart", {"dish_id": safe_dish.id, "quantity": 1}))["ok"]
+        llm_prev = ScriptedFakeLLM(
+            [
+                LLMResponse(tool_calls=[ToolCall(id="p1", name="preview_order", arguments={})]),
+                LLMResponse(content="Preview ready. Cash on Delivery, UPI, or Card?"),
+            ]
+        )
+        ev_p = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message="preview this order",
+                conversation_id=None,
+                mcp_client=mcp_client,
+                llm_client=llm_prev,
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        conv_p = next(p["conversation_id"] for e, p in ev_p if e == "done")
+        assert not any(e == "order_status" for e, _ in ev_p)
+
+        ev_done = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message="कैश ऑन डिलीवरी",
+                conversation_id=conv_p,
+                mcp_client=mcp_client,
+                llm_client=ScriptedFakeLLM([]),
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        assert any(e == "order_status" for e, _ in ev_done)
+        assert "Cash on Delivery" in "".join(p["text"] for e, p in ev_done if e == "token")
+
+
+@pytest.mark.asyncio
 async def test_genie_long_and_short_term_memory(db, test_db_url):
     """Long-term preferences persist across chats; short-term summary captures older turns."""
     from backend.app.genie.memory import (
