@@ -378,7 +378,18 @@ export function ChatView({ profile }: { profile: Profile }) {
             setConversationId(meta.conversation_id);
           }
           setMessages((prev) =>
-            prev.map((m) => (m.id === asstId ? { ...m, meta: meta as any } : m))
+            prev.map((m) =>
+              m.id === asstId
+                ? {
+                    ...m,
+                    meta: meta as any,
+                    cards:
+                      Array.isArray(meta?.cards) && meta.cards.length > 0
+                        ? (meta.cards as FoodCardItem[])
+                        : m.cards,
+                  }
+                : m
+            )
           );
         },
       }
@@ -584,6 +595,13 @@ export function ChatView({ profile }: { profile: Profile }) {
         );
         break;
       }
+      case "cards":
+        if (asstId && data && Array.isArray(data.items) && data.items.length > 0) {
+          setMessages((prev) =>
+            prev.map((m) => (m.id === asstId ? { ...m, cards: data.items } : m))
+          );
+        }
+        break;
       case "cart":
         if (data && Array.isArray(data.items)) setCart(data as Cart);
         break;
@@ -610,7 +628,18 @@ export function ChatView({ profile }: { profile: Profile }) {
         }
         if (asstId) {
           setMessages((prev) =>
-            prev.map((m) => (m.id === asstId ? { ...m, meta: data } : m))
+            prev.map((m) =>
+              m.id === asstId
+                ? {
+                    ...m,
+                    meta: data,
+                    cards:
+                      Array.isArray(data?.cards) && data.cards.length > 0
+                        ? data.cards
+                        : m.cards,
+                  }
+                : m
+            )
           );
         }
         api.getCart().then(setCart).catch(() => {});
