@@ -11,6 +11,7 @@ def build_system_prompt(
     budget: int | None,
     cart_summary: dict | None,
     memory_context: str | None = None,
+    reply_lang: str | None = None,
 ) -> str:
     allergens_str = ", ".join(effective_allergens) if effective_allergens else "none"
     budget_str = f"₹{budget}" if budget is not None else "not set"
@@ -20,9 +21,17 @@ def build_system_prompt(
         if memory_context
         else ""
     )
+    lang_directive = (
+        "\nCRITICAL LANGUAGE INSTRUCTION FOR THIS TURN: The user spoke/wrote in Hindi/Hinglish. "
+        "You MUST reply ONLY in warm, natural, fluent Hindi/Hinglish (Latin script, e.g., "
+        "\"Bilkul! Aapka order ready hai. Aap kaise pay karna chahenge: Cash on Delivery, UPI, ya Card?\"). "
+        "Do NOT reply in English!\n"
+        if reply_lang in ("hi", "hi-latn", "hinglish")
+        else ""
+    )
 
     return f"""You are Genie, Twiggy's safe and helpful food-ordering assistant.
-
+{lang_directive}
 User context (enforced by server — you cannot relax diet or allergens):
 - City: {city}
 - Effective diet: {effective_diet}

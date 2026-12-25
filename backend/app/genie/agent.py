@@ -36,6 +36,7 @@ from backend.app.genie.memory import (
 )
 from backend.app.genie.models import GenieConversation, GenieMessage
 from backend.app.genie.prompts import build_system_prompt
+from backend.app.voice.lang_detect import detect_language
 
 MAX_TOOL_CALLS = 8
 _HAS_DISCOVERY_OR_ADD_RE = re.compile(
@@ -300,6 +301,8 @@ async def run_genie_turn(
         return _sse("done", meta)
 
     # 1. Deterministic constraint extraction (monotonically tighten)
+    turn_lang = detect_language(message).lang
+    is_hindi_turn = turn_lang in ("hi", "hi-latn", "hinglish")
     extracted = extract_constraints(message)
     if extracted.allergens:
         conv.extra_excluded_allergens_json = merge_allergens(
@@ -464,12 +467,22 @@ async def run_genie_turn(
                 err = prev_res.get("error") or {}
                 if err.get("code") == "EMPTY_CART" and seen_dishes:
                     recent_dish = next(reversed(seen_dishes.values()))
-                    reply = (
-                        f"Your cart is empty right now. Would you like me to add "
-                        f"{recent_dish['name']} from {recent_dish['restaurant']} first?"
-                    )
+                    if is_hindi_turn:
+                        reply = (
+                            f"Abhi aapke cart mein kuch nahi hai. Kya main "
+                            f"{recent_dish['restaurant']} se {recent_dish['name']} add kar doon?"
+                        )
+                    else:
+                        reply = (
+                            f"Your cart is empty right now. Would you like me to add "
+                            f"{recent_dish['name']} from {recent_dish['restaurant']} first?"
+                        )
                 else:
-                    reply = err.get("message") or "Your cart is empty. Tell me what you'd like to eat first!"
+                    reply = err.get("message") or (
+                        "Abhi aapka cart khali hai. Batao, pehle kya khana hai?"
+                        if is_hindi_turn
+                        else "Your cart is empty. Tell me what you'd like to eat first!"
+                    )
                 yield _sse("token", {"text": reply})
                 yield _finish_assistant(reply)
                 return
@@ -485,15 +498,27 @@ async def run_genie_turn(
             db.commit()
             yield _sse("preview", prev_data)
             if explicit_method:
-                reply = (
-                    f"Ready to place your order from {prev_data['restaurant_name']} for ₹{prev_data['total']} "
-                    f"(ETA {prev_data['eta_minutes']} min) with {pay_label} selected. Reply yes or tap Confirm."
-                )
+                if is_hindi_turn:
+                    reply = (
+                        f"{prev_data['restaurant_name']} se aapka order preview ready hai — ₹{prev_data['total']} "
+                        f"(ETA {prev_data['eta_minutes']} min), {pay_label} selected. Confirm karne ke liye haan boliye ya Confirm tap kijiye."
+                    )
+                else:
+                    reply = (
+                        f"Ready to place your order from {prev_data['restaurant_name']} for ₹{prev_data['total']} "
+                        f"(ETA {prev_data['eta_minutes']} min) with {pay_label} selected. Reply yes or tap Confirm."
+                    )
             else:
-                reply = (
-                    f"Ready to place your order from {prev_data['restaurant_name']} for ₹{prev_data['total']} "
-                    f"(ETA {prev_data['eta_minutes']} min). Which payment method would you like: Cash on Delivery, UPI, or Card?"
-                )
+                if is_hindi_turn:
+                    reply = (
+                        f"{prev_data['restaurant_name']} se aapka order ready hai — ₹{prev_data['total']} "
+                        f"(ETA {prev_data['eta_minutes']} min). Aap kaise pay karna chahenge: Cash on Delivery, UPI, ya Card?"
+                    )
+                else:
+                    reply = (
+                        f"Ready to place your order from {prev_data['restaurant_name']} for ₹{prev_data['total']} "
+                        f"(ETA {prev_data['eta_minutes']} min). Which payment method would you like: Cash on Delivery, UPI, or Card?"
+                    )
         else:
             conv.payment_method = method if explicit_method else None
             conv.payment_summary = pay_label if explicit_method else None
@@ -541,6 +566,7 @@ async def run_genie_turn(
         budget=conv.max_price if conv.max_price is not None else profile_budget,
         cart_summary=cart_data,
         memory_context=mem_context,
+        reply_lang=turn_lang,
     )
     llm_messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
     recent_msgs = conv.messages[-10:]

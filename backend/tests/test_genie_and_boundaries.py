@@ -557,8 +557,8 @@ async def test_devanagari_place_order_and_llm_preview_sets_awaiting_method(db, t
             )
         )
         empty_text = "".join(p["text"] for e, p in ev_empty if e == "token").lower()
-        assert "cart is empty" in empty_text
-        assert "would you like me to add" in empty_text
+        assert "cart" in empty_text
+        assert "add kar doon" in empty_text or "would you like me to add" in empty_text
 
         # Issue #3: LLM calls preview_order -> sets payment_stage="awaiting_method" -> next turn "COD" places it
         assert (await mcp_client.call_tool("add_to_cart", {"dish_id": safe_dish.id, "quantity": 1}))["ok"]
