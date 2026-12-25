@@ -104,3 +104,10 @@ def test_voice_status_reports_provider_and_lang_detector(monkeypatch):
     data = r.json()
     assert data["stt_provider"] == "sarvam"
     assert data["lang_detector"] == "heuristic-hinglish-v1"
+
+
+def test_stt_drops_punctuation_only_hallucinations():
+    assert stt._sanitize_transcript("۔ ۔ ۔ ۔ ۔ ۔ ۔ ۔") == ""
+    assert stt._sanitize_transcript("... --- !!!") == ""
+    assert stt._sanitize_transcript("I want to eat something sweet.") == "I want to eat something sweet."
+    assert stt._sanitize_transcript("मुझे पनीर डोसा चाहिए") == "मुझे पनीर डोसा चाहिए"

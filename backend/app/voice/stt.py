@@ -13,6 +13,7 @@ from __future__ import annotations
 import io
 import logging
 import os
+import re
 import threading
 import wave
 from typing import Any
@@ -20,6 +21,16 @@ from typing import Any
 import httpx
 
 logger = logging.getLogger(__name__)
+
+# Filter Whisper silence hallucinations made solely of punctuation/symbols (e.g. "۔ ۔ ۔ ۔")
+_REAL_WORD_CHAR_RE = re.compile(r"[A-Za-z0-9\u0900-\u097F]")
+
+
+def _sanitize_transcript(text: str) -> str:
+    cleaned = (text or "").strip()
+    if not cleaned or not _REAL_WORD_CHAR_RE.search(cleaned):
+        return ""
+    return cleaned
 
 _lock = threading.Lock()
 _model: Any | None = None
@@ -185,8 +196,12 @@ def transcribe_pcm16(pcm_bytes: bytes, sample_rate: int = 16000) -> str:
         vad_filter=False,
     )
     text = " ".join(seg.text.strip() for seg in segments if seg.text and seg.text.strip())
-    result = text.strip()
+    raw_result = text.strip()
+    result = _sanitize_transcript(raw_result)
     detected_lang = getattr(info, "language", transcribe_lang or "auto")
+    if raw_result and not result:
+        logger.info("STT [local:%s lang=%s] dropped punctuation-only hallucination: %r", _model_name, detected_lang, raw_result[:60])
+        return ""
     logger.info(
         "STT [local:%s lang=%s] transcribed (%.2fs, rms=%.4f): %r",
         _model_name,
