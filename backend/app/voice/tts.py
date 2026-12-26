@@ -24,8 +24,6 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
 from backend.app.config import ROOT_DIR
 from backend.app.voice.lang_detect import LangDetection, detect_language
 
@@ -115,7 +113,9 @@ def get_mesm_tts() -> Any | None:
             return None
 
 
-def _float32_to_wav_bytes(audio: np.ndarray, sample_rate: int = MESM_SAMPLE_RATE) -> bytes:
+def _float32_to_wav_bytes(audio: Any, sample_rate: int = MESM_SAMPLE_RATE) -> bytes:
+    import numpy as np
+
     pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).round().astype("<i2")
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
