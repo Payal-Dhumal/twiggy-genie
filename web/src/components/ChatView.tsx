@@ -23,6 +23,7 @@ import type { Cart, ChatMessage, FoodCardItem, Order, PreviewOrder, Profile, Too
 import { OrderTracker } from "./OrderTracker";
 import { SafeMarkdown } from "./SafeMarkdown";
 import { VoiceCallBar, type VoiceCallState } from "./VoiceCallBar";
+import type { PanelKey } from "./VoiceStage";
 import { CookingIndicator } from "./CookingIndicator";
 import { speakBrowserChunked } from "../utils/speech";
 
@@ -244,6 +245,9 @@ export function ChatView({ profile }: { profile: Profile }) {
   const [lastPlacedOrder, setLastPlacedOrder] = useState<Order | null>(null);
   const [highlightedOrderId, setHighlightedOrderId] = useState<string | null>(null);
   const [inCall, setInCall] = useState(false);
+  const [voicePanel, setVoicePanel] = useState<PanelKey>("dishes");
+  const [voiceDishes, setVoiceDishes] = useState<FoodCardItem[]>([]);
+  const [voiceEmptySearch, setVoiceEmptySearch] = useState(false);
   const [voiceTurnLocked, setVoiceTurnLocked] = useState(false);
   const [voiceState, setVoiceState] = useState<VoiceCallState>("connecting");
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
@@ -460,6 +464,7 @@ export function ChatView({ profile }: { profile: Profile }) {
     try {
       const prev = await api.previewCheckout();
       setPreview(prev);
+      if (inCall) setVoicePanel("checkout");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not generate order preview");
     } finally {
@@ -488,6 +493,7 @@ export function ChatView({ profile }: { profile: Profile }) {
       setPreview(null);
       setHighValueAckStep(false);
       setLastPlacedOrder(placed);
+      if (inCall) setVoicePanel("order");
       setOrders((prev) => {
         const rest = prev.filter((x) => x.order_id !== placed.order_id);
         return [placed, ...rest];
@@ -593,6 +599,33 @@ export function ChatView({ profile }: { profile: Profile }) {
         setMessages((prev) =>
           prev.map((m) => (m.id === asstId ? { ...m, tool_trace: [...trace] } : m))
         );
+
+        // Switch VoiceStage panel on assistant tool outcomes
+        if (data?.ok) {
+          if (data.name === "search_restaurants") {
+            const rests = Array.isArray(data.result?.restaurants) ? data.result.restaurants : [];
+            const dishCount = rests.reduce(
+              (n: number, r: any) => n + (Array.isArray(r?.matching_dishes) ? r.matching_dishes.length : 0),
+              0
+            );
+            if (dishCount === 0) {
+              setVoiceDishes([]);
+              setVoiceEmptySearch(true);
+              setVoicePanel("dishes");
+            }
+          } else if (data.name === "get_menu") {
+            const dishes = Array.isArray(data.result?.dishes) ? data.result.dishes : [];
+            if (dishes.length === 0) {
+              setVoiceDishes([]);
+              setVoiceEmptySearch(true);
+              setVoicePanel("dishes");
+            }
+          } else if (data.name === "add_to_cart" || data.name === "view_cart") {
+            setVoicePanel("cart");
+          } else if (data.name === "track_order") {
+            setVoicePanel("order");
+          }
+        }
         break;
       }
       case "cards":
@@ -600,14 +633,20 @@ export function ChatView({ profile }: { profile: Profile }) {
           setMessages((prev) =>
             prev.map((m) => (m.id === asstId ? { ...m, cards: data.items } : m))
           );
+          setVoiceDishes(data.items);
+          setVoiceEmptySearch(false);
+          setVoicePanel("dishes");
         }
         break;
       case "cart":
-        if (data && Array.isArray(data.items)) setCart(data as Cart);
+        if (data && Array.isArray(data.items)) {
+          setCart(data as Cart);
+        }
         break;
       case "preview":
         if (data && typeof data === "object" && data.confirmation_id && Array.isArray(data.items)) {
           setPreview(data as PreviewOrder);
+          setVoicePanel("checkout");
         } else {
           setPreview(null);
         }
@@ -618,6 +657,7 @@ export function ChatView({ profile }: { profile: Profile }) {
         } else {
           api.listOrders().then(setOrders).catch(() => {});
         }
+        setVoicePanel("order");
         break;
       case "error":
         setError(data?.message ?? "Voice error");
@@ -641,6 +681,10 @@ export function ChatView({ profile }: { profile: Profile }) {
                 : m
             )
           );
+        }
+        if (Array.isArray(data?.cards) && data.cards.length > 0) {
+          setVoiceDishes(data.cards);
+          setVoiceEmptySearch(false);
         }
         api.getCart().then(setCart).catch(() => {});
         api.listOrders().then(setOrders).catch(() => {});
@@ -803,11 +847,494 @@ export function ChatView({ profile }: { profile: Profile }) {
     setInCall(false);
     setVoiceTurnLocked(false);
     setVoiceState("connecting");
+    setVoiceDishes([]);
+    setVoiceEmptySearch(false);
+    setVoicePanel("dishes");
     setConversationId(null);
     setMessages([]);
     setPreview(null);
     setError(null);
   };
+
+  const cartCount = cart ? cart.items.reduce((sum, it) => sum + it.quantity, 0) : 0;
+
+  const errorBannerNode = error ? (
+    <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs flex items-center justify-between gap-2">
+      <span>{error}</span>
+      <button type="button" onClick={() => setError(null)} className="text-red-500 hover:text-red-800 font-semibold">
+        ×
+      </button>
+    </div>
+  ) : null;
+
+  const noticeBannerNode = notice ? (
+    <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs">{notice}</div>
+  ) : null;
+
+  const replaceCartBannerNode = pendingReplaceCard ? (
+    <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 flex flex-wrap items-center justify-between gap-2 text-xs">
+      <div className="text-amber-900">
+        Your cart has items from <span className="font-semibold">{cart?.restaurant_name || "another restaurant"}</span>. Replace cart with{" "}
+        <span className="font-semibold">{pendingReplaceCard.dish.name}</span> from{" "}
+        <span className="font-semibold">{pendingReplaceCard.restaurantName}</span>?
+      </div>
+      <div className="flex gap-2 shrink-0">
+        <button
+          type="button"
+          disabled={cartBusy}
+          onClick={() => handleAddDishCard(pendingReplaceCard, true)}
+          className="px-3 py-1.5 rounded-lg bg-[#c2410c] hover:bg-[#9a3412] text-white font-semibold disabled:opacity-50"
+        >
+          Replace cart
+        </button>
+        <button
+          type="button"
+          disabled={cartBusy}
+          onClick={() => setPendingReplaceCard(null)}
+          className="px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 font-medium hover:bg-amber-100"
+        >
+          Keep cart
+        </button>
+      </div>
+    </div>
+  ) : null;
+
+  const previewCardNode =
+    preview && preview.confirmation_id && Array.isArray(preview.items) ? (
+      <div className="rounded-xl border-2 border-twiggy-500 bg-orange-50/70 p-4 space-y-3 shadow-sm">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900">Order Preview — {preview.restaurant_name}</h3>
+            <p className="text-[11px] text-slate-500">Deliver to: {preview.address}</p>
+          </div>
+          <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-white border border-orange-200 text-twiggy-700 shrink-0">
+            ETA {preview.eta_minutes} min
+          </span>
+        </div>
+
+        <div className="rounded-lg bg-white border border-orange-100 p-2.5 text-xs text-slate-700 space-y-1.5">
+          {preview.items.map((it) => (
+            <div key={it.dish_id} className="flex justify-between gap-2">
+              <span>
+                {it.quantity}× {it.name}
+              </span>
+              <span className="font-medium text-slate-900">₹{it.line_total}</span>
+            </div>
+          ))}
+        </div>
+
+        <div className="space-y-1 text-xs border-t border-orange-200 pt-2">
+          <div className="flex justify-between text-slate-600">
+            <span>Subtotal</span>
+            <span>₹{preview.total}</span>
+          </div>
+          <div className="flex justify-between text-slate-600">
+            <span>Delivery charges</span>
+            <span className="text-emerald-700 font-medium">Free (₹0)</span>
+          </div>
+          <div className="flex justify-between text-slate-600">
+            <span>Taxes</span>
+            <span>₹0</span>
+          </div>
+          <div className="flex justify-between text-sm font-bold text-slate-900 pt-1">
+            <span>Total</span>
+            <span>₹{preview.total}</span>
+          </div>
+        </div>
+
+        {preview.needs_high_value_ack && (
+          <div className="flex items-center gap-2 p-2.5 rounded-lg bg-amber-100 text-amber-900 text-xs">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>
+              {highValueAckStep
+                ? `Final confirmation required for high-value order of ₹${preview.total}.`
+                : "Order exceeds ₹2,000 — requires an additional explicit confirmation."}
+            </span>
+          </div>
+        )}
+        {preview.warnings?.map((w, i) => (
+          <div key={i} className="text-xs text-amber-800 bg-amber-50 p-2 rounded">
+            ⚠ {w}
+          </div>
+        ))}
+        <div className="flex gap-2">
+          <button
+            type="button"
+            disabled={busy || cartBusy}
+            onClick={handleConfirmPlaceOrder}
+            className="flex-1 py-2.5 rounded-lg bg-[#c2410c] hover:bg-[#9a3412] text-white text-xs font-semibold disabled:opacity-50 transition"
+          >
+            {cartBusy
+              ? "Placing order..."
+              : preview.needs_high_value_ack && highValueAckStep
+              ? `Confirm ₹${preview.total} and Place Order`
+              : "Confirm and Place Order"}
+          </button>
+          <button
+            type="button"
+            disabled={busy || cartBusy}
+            onClick={() => {
+              setPreview(null);
+              setHighValueAckStep(false);
+              setNotice(null);
+            }}
+            className="px-4 py-2.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50"
+          >
+            Cancel
+          </button>
+        </div>
+      </div>
+    ) : null;
+
+  const lastPlacedOrderNode = lastPlacedOrder ? (
+    <div className="rounded-xl border border-emerald-300 bg-emerald-50 p-4 space-y-2.5">
+      <div className="flex items-center gap-2 text-emerald-800">
+        <CheckCircle2 className="w-5 h-5 shrink-0" />
+        <div>
+          <div className="text-sm font-bold">Order placed successfully!</div>
+          <div className="text-xs text-emerald-700">
+            Order #{lastPlacedOrder.order_id.slice(0, 8)} · {lastPlacedOrder.restaurant_name} · ETA{" "}
+            {lastPlacedOrder.eta_minutes} min
+          </div>
+        </div>
+      </div>
+      <div className="text-xs text-emerald-900">
+        {(lastPlacedOrder.items ?? []).map((i) => `${i.quantity}× ${i.name}`).join(", ")} ·{" "}
+        <span className="font-semibold">₹{lastPlacedOrder.total}</span>
+      </div>
+      <button
+        type="button"
+        onClick={() => handleTrackOrderClick(lastPlacedOrder.order_id)}
+        className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition"
+      >
+        Track Order
+      </button>
+    </div>
+  ) : null;
+
+  const cartCardNode = (
+    <div className="bg-white rounded-2xl border border-slate-200 p-4">
+      <div className="flex items-center justify-between mb-3">
+        <div className="flex items-center gap-2">
+          <ShoppingBag className="w-4 h-4 text-[#c2410c]" />
+          <h2 className="text-sm font-semibold">Live Cart</h2>
+        </div>
+        {cart && cart.items.length > 0 && (
+          <button
+            type="button"
+            onClick={handleClearCart}
+            className="text-slate-400 hover:text-red-600"
+            title="Clear cart"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
+
+      {!cart || cart.items.length === 0 ? (
+        <p className="text-xs text-slate-400">Your cart is empty.</p>
+      ) : (
+        <div className="space-y-3">
+          <div className="text-xs font-semibold text-slate-800">{cart.restaurant_name}</div>
+          <div className="space-y-2">
+            {cart.items.map((it) => (
+              <div key={it.dish_id} className="flex items-center justify-between gap-2 text-xs">
+                <div className="min-w-0 flex-1">
+                  <div className="text-slate-800 font-medium truncate">{it.name}</div>
+                  <div className="text-[11px] text-slate-400">₹{it.unit_price} each</div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={cartBusy}
+                    onClick={() => handleUpdateQty(it.dish_id, it.quantity - 1)}
+                    className="w-6 h-6 rounded-md border border-slate-200 flex items-center justify-center text-slate-600 hover:bg-slate-100 disabled:opacity-50"
+                    title={it.quantity === 1 ? "Remove item" : "Decrease quantity"}
+                  >
+                    <Minus className="w-3 h-3" />
+                  </button>
+                  <span className="w-4 text-center font-semibold text-slate-800">{it.quantity}</span>
+                  <button
+                    type="button"
+                    disabled={cartBusy}
+                    onClick={() => handleUpdateQty(it.dish_id, it.quantity + 1)}
+                    className="w-6 h-6 rounded-md border border-slate-200 flex items-center justify-center text-slate-600 hover:bg-slate-100 disabled:opacity-50"
+                    title="Increase quantity"
+                  >
+                    <Plus className="w-3 h-3" />
+                  </button>
+                </div>
+                <div className="w-12 text-right font-semibold text-slate-900 shrink-0">
+                  ₹{it.line_total}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="border-t border-slate-100 pt-2 space-y-1 text-xs">
+            <div className="flex justify-between text-slate-500">
+              <span>Subtotal</span>
+              <span>₹{cart.total}</span>
+            </div>
+            <div className="flex justify-between text-slate-500">
+              <span>Delivery fee</span>
+              <span className="text-emerald-600 font-medium">Free (₹0)</span>
+            </div>
+            <div className="flex justify-between text-slate-500">
+              <span>Taxes</span>
+              <span>₹0</span>
+            </div>
+            <div className="flex justify-between text-sm font-bold text-slate-900 pt-1">
+              <span>Total</span>
+              <span>₹{cart.total}</span>
+            </div>
+          </div>
+
+          {cart.eta_minutes && (
+            <div className="text-xs text-slate-500 flex items-center gap-1">
+              <Clock className="w-3.5 h-3.5 text-slate-400" />
+              Estimated delivery: {cart.eta_minutes} min
+            </div>
+          )}
+          {cart.warnings.map((w, i) => (
+            <div key={i} className="text-xs text-amber-700 bg-amber-50 p-2 rounded">
+              {w}
+            </div>
+          ))}
+          {!preview && (
+            <button
+              type="button"
+              disabled={busy || cartBusy}
+              onClick={handleProceedToCheckout}
+              className="w-full py-2.5 rounded-lg bg-[#c2410c] hover:bg-[#9a3412] text-white text-xs font-semibold transition disabled:opacity-50 shadow-sm"
+            >
+              {cartBusy ? "Preparing preview..." : "Proceed to Checkout"}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+
+  const ordersListNode = (
+    <div ref={ordersRef} className="space-y-3">
+      <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500 px-1">Recent Orders</h2>
+      {orders.length === 0 ? (
+        <div className="bg-white rounded-2xl border border-slate-200 p-4 text-xs text-slate-400">
+          No orders placed yet.
+        </div>
+      ) : (
+        orders.slice(0, 5).map((o) => (
+          <div
+            key={o.order_id}
+            className={
+              highlightedOrderId === o.order_id
+                ? "rounded-xl ring-2 ring-emerald-400 transition"
+                : ""
+            }
+          >
+            <OrderTracker order={o} onCancel={handleCancelOrder} />
+          </div>
+        ))
+      )}
+    </div>
+  );
+
+  const messageListNode = (
+    <div className="space-y-4">
+      {messages.length === 0 && (
+        <div className="h-full flex flex-col items-center justify-center text-center px-4 py-12 text-slate-500">
+          <div className="w-12 h-12 rounded-2xl bg-orange-50 text-twiggy-500 flex items-center justify-center mb-3">
+            <Sparkles className="w-6 h-6" />
+          </div>
+          <p className="text-sm font-medium text-slate-700">What are you craving today?</p>
+          <p className="text-xs mt-1 max-w-sm">
+            Your diet and allergen limits are enforced in server code on every search, cart change, and order.
+          </p>
+          <div className="mt-4 flex flex-wrap gap-2 justify-center">
+            {[
+              "Spicy veg under ₹300 in 30 mins",
+              "Find me a high-rated biryani",
+              "Something light for dinner",
+            ].map((s) => (
+              <button
+                key={s}
+                type="button"
+                onClick={() => sendTurn({ message: s })}
+                className="text-xs px-3 py-1.5 rounded-full border border-slate-200 hover:border-twiggy-500 hover:text-twiggy-600 transition"
+              >
+                {s}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {messages.map((m, idx) => {
+        const foodCards =
+          m.role === "assistant" && Array.isArray(m.cards) && m.cards.length > 0
+            ? m.cards.map(foodItemToCard)
+            : [];
+        const displayText = m.content;
+        const isLastAssistant = idx === messages.length - 1 && m.role === "assistant";
+
+        return (
+          <div key={m.id} className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}>
+            <div
+              className={`max-w-[88%] rounded-2xl px-4 py-3 text-sm break-words ${
+                m.role === "user"
+                  ? "bg-[#c2410c] text-white shadow-sm whitespace-pre-wrap"
+                  : "bg-slate-50 text-slate-800 border border-slate-200 shadow-sm"
+              }`}
+            >
+              {m.role === "assistant" ? (
+                displayText ? (
+                  <SafeMarkdown content={displayText} />
+                ) : foodCards.length > 0 ? (
+                  <p className="text-sm text-slate-700">Here are some matching options for you:</p>
+                ) : isLastAssistant && inputLocked ? (
+                  <CookingIndicator />
+                ) : null
+              ) : (
+                m.content
+              )}
+              {foodCards.length > 0 && (
+                <FoodRecommendationCards
+                  cards={foodCards}
+                  disabled={busy || cartBusy}
+                  addedDishIds={addedDishIds}
+                  onAddToCart={handleAddDishCard}
+                />
+              )}
+              {m.role === "assistant" && m.tool_trace && <ToolTraceBlock trace={m.tool_trace} />}
+              {m.role === "assistant" && (displayText || m.content) && (
+                <div className="mt-2 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleDictateMessage(m.id, m.content || displayText)}
+                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium border transition ${
+                      speakingMsgId === m.id
+                        ? "bg-[#c2410c] border-[#c2410c] text-white"
+                        : "bg-white border-slate-200 text-slate-500 hover:text-[#c2410c] hover:border-orange-300"
+                    }`}
+                    title={speakingMsgId === m.id ? "Stop audio" : "Listen"}
+                    aria-label={speakingMsgId === m.id ? "Stop audio playback" : "Listen to reply"}
+                    aria-pressed={speakingMsgId === m.id}
+                  >
+                    {loadingAudioMsgId === m.id ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : speakingMsgId === m.id ? (
+                      <Square className="w-3 h-3" />
+                    ) : (
+                      <Volume2 className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                  {m.meta?.tool_calls !== undefined && (
+                    <span className="text-[10px] text-slate-400">
+                      {m.meta.tool_calls} tools · {m.meta.latency_ms ?? 0}ms
+                      {m.meta.cost_usd ? ` · $${m.meta.cost_usd.toFixed(5)}` : ""}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+
+  const openVoiceMode = () => {
+    setError(null);
+    stopDictation();
+    if (!inCall) {
+      // Seed dishes from latest chat message with cards so voice view feels instant
+      const lastCardMsg = [...messages]
+        .reverse()
+        .find((m) => m.role === "assistant" && Array.isArray(m.cards) && m.cards.length > 0);
+      setVoiceDishes(lastCardMsg?.cards ?? []);
+      setVoiceEmptySearch(false);
+      setVoicePanel(
+        preview ? "checkout" : lastCardMsg?.cards?.length ? "dishes" : cartCount > 0 ? "cart" : "dishes"
+      );
+      setInCall(true);
+    } else {
+      setInCall(false);
+    }
+  };
+
+  // While a voice call is active, render ONLY VoiceCallBar (which portals VoiceStage).
+  // Do NOT render chat/cards/preview/OrderTracker behind the overlay.
+  if (inCall) {
+    const voicePanels: Partial<Record<PanelKey, React.ReactNode>> = {
+      dishes:
+        voiceDishes.length > 0 ? (
+          <div className="space-y-3">
+            {errorBannerNode}
+            {noticeBannerNode}
+            {replaceCartBannerNode}
+            <FoodRecommendationCards
+              cards={voiceDishes.map(foodItemToCard)}
+              disabled={busy || cartBusy}
+              addedDishIds={addedDishIds}
+              onAddToCart={handleAddDishCard}
+            />
+          </div>
+        ) : voiceEmptySearch ? (
+          <div className="space-y-3 pt-12 text-center">
+            {errorBannerNode}
+            <p className="text-sm font-medium text-slate-700">
+              No matching dishes. Try another name or a higher budget.
+            </p>
+          </div>
+        ) : error ? (
+          <div className="space-y-3 pt-12">{errorBannerNode}</div>
+        ) : undefined,
+      cart:
+        cart && cart.items.length > 0 ? (
+          <div className="space-y-3">
+            {errorBannerNode}
+            {noticeBannerNode}
+            {replaceCartBannerNode}
+            {cartCardNode}
+          </div>
+        ) : undefined,
+      checkout: previewCardNode ? (
+        <div className="space-y-3">
+          {errorBannerNode}
+          {noticeBannerNode}
+          {previewCardNode}
+        </div>
+      ) : undefined,
+      order:
+        orders.length > 0 || lastPlacedOrder ? (
+          <div className="space-y-3">
+            {errorBannerNode}
+            {lastPlacedOrderNode}
+            {ordersListNode}
+          </div>
+        ) : undefined,
+    };
+
+    return (
+      <VoiceCallBar
+        conversationId={conversationId}
+        stopSignal={voiceStopSignal}
+        panels={voicePanels}
+        active={voicePanel}
+        onSelect={setVoicePanel}
+        cartCount={cartCount}
+        chat={messageListNode}
+        onUserTranscript={handleVoiceTranscript}
+        onGenieEvent={handleVoiceGenieEvent}
+        onVoiceAudioBlob={handleVoiceAudioBlob}
+        onTurnLockChange={handleVoiceTurnLock}
+        onStateChange={handleVoiceStateChange}
+        onEnd={handleVoiceEnd}
+        onError={handleVoiceError}
+      />
+    );
+  }
 
   return (
     <div className="max-w-7xl mx-auto p-3 sm:p-4 grid lg:grid-cols-3 gap-4 h-[calc(100vh-4rem)]">
@@ -836,285 +1363,15 @@ export function ChatView({ profile }: { profile: Profile }) {
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
-          {messages.length === 0 && (
-            <div className="h-full flex flex-col items-center justify-center text-center px-4 text-slate-500">
-              <div className="w-12 h-12 rounded-2xl bg-orange-50 text-twiggy-500 flex items-center justify-center mb-3">
-                <Sparkles className="w-6 h-6" />
-              </div>
-              <p className="text-sm font-medium text-slate-700">What are you craving today?</p>
-              <p className="text-xs mt-1 max-w-sm">
-                Your diet and allergen limits are enforced in server code on every search, cart change, and order.
-              </p>
-              <div className="mt-4 flex flex-wrap gap-2 justify-center">
-                {[
-                  "Spicy veg under ₹300 in 30 mins",
-                  "Find me a high-rated biryani",
-                  "Something light for dinner",
-                ].map((s) => (
-                  <button
-                    key={s}
-                    type="button"
-                    onClick={() => sendTurn({ message: s })}
-                    className="text-xs px-3 py-1.5 rounded-full border border-slate-200 hover:border-twiggy-500 hover:text-twiggy-600 transition"
-                  >
-                    {s}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {messages.map((m, idx) => {
-            const foodCards =
-              m.role === "assistant" && Array.isArray(m.cards) && m.cards.length > 0
-                ? m.cards.map(foodItemToCard)
-                : [];
-            const displayText = m.content;
-            const isLastAssistant = idx === messages.length - 1 && m.role === "assistant";
-
-            return (
-              <div key={m.id} className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}>
-                <div
-                  className={`max-w-[88%] rounded-2xl px-4 py-3 text-sm break-words ${
-                    m.role === "user"
-                      ? "bg-[#c2410c] text-white shadow-sm whitespace-pre-wrap"
-                      : "bg-slate-50 text-slate-800 border border-slate-200 shadow-sm"
-                  }`}
-                >
-                  {m.role === "assistant" ? (
-                    displayText ? (
-                      <SafeMarkdown content={displayText} />
-                    ) : foodCards.length > 0 ? (
-                      <p className="text-sm text-slate-700">Here are some matching options for you:</p>
-                    ) : isLastAssistant && inputLocked ? (
-                      <CookingIndicator />
-                    ) : null
-                  ) : (
-                    m.content
-                  )}
-                  {foodCards.length > 0 && (
-                    <FoodRecommendationCards
-                      cards={foodCards}
-                      disabled={busy || cartBusy}
-                      addedDishIds={addedDishIds}
-                      onAddToCart={handleAddDishCard}
-                    />
-                  )}
-                  {m.role === "assistant" && m.tool_trace && <ToolTraceBlock trace={m.tool_trace} />}
-                  {m.role === "assistant" && (displayText || m.content) && (
-                    <div className="mt-2 flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => handleDictateMessage(m.id, m.content || displayText)}
-                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium border transition ${
-                          speakingMsgId === m.id
-                            ? "bg-twiggy-500 border-twiggy-500 text-white"
-                            : "bg-white border-slate-200 text-slate-500 hover:text-twiggy-600 hover:border-orange-300"
-                        }`}
-                        title={speakingMsgId === m.id ? "Stop audio" : "Listen"}
-                        aria-label={speakingMsgId === m.id ? "Stop audio playback" : "Listen to reply"}
-                        aria-pressed={speakingMsgId === m.id}
-                      >
-                        {loadingAudioMsgId === m.id ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : speakingMsgId === m.id ? (
-                          <Square className="w-3 h-3" />
-                        ) : (
-                          <Volume2 className="w-3.5 h-3.5" />
-                        )}
-                      </button>
-                      {m.meta?.tool_calls !== undefined && (
-                        <span className="text-[10px] text-slate-400">
-                          {m.meta.tool_calls} tools · {m.meta.latency_ms ?? 0}ms
-                          {m.meta.cost_usd ? ` · $${m.meta.cost_usd.toFixed(5)}` : ""}
-                        </span>
-                      )}
-                    </div>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-
-          {preview && preview.confirmation_id && Array.isArray(preview.items) && (
-            <div className="rounded-xl border-2 border-twiggy-500 bg-orange-50/70 p-4 space-y-3 shadow-sm">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-bold text-slate-900">Order Preview — {preview.restaurant_name}</h3>
-                  <p className="text-[11px] text-slate-500">Deliver to: {preview.address}</p>
-                </div>
-                <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-white border border-orange-200 text-twiggy-700 shrink-0">
-                  ETA {preview.eta_minutes} min
-                </span>
-              </div>
-
-              <div className="rounded-lg bg-white border border-orange-100 p-2.5 text-xs text-slate-700 space-y-1.5">
-                {preview.items.map((it) => (
-                  <div key={it.dish_id} className="flex justify-between gap-2">
-                    <span>
-                      {it.quantity}× {it.name}
-                    </span>
-                    <span className="font-medium text-slate-900">₹{it.line_total}</span>
-                  </div>
-                ))}
-              </div>
-
-              <div className="space-y-1 text-xs border-t border-orange-200 pt-2">
-                <div className="flex justify-between text-slate-600">
-                  <span>Subtotal</span>
-                  <span>₹{preview.total}</span>
-                </div>
-                <div className="flex justify-between text-slate-600">
-                  <span>Delivery charges</span>
-                  <span className="text-emerald-700 font-medium">Free (₹0)</span>
-                </div>
-                <div className="flex justify-between text-slate-600">
-                  <span>Taxes</span>
-                  <span>₹0</span>
-                </div>
-                <div className="flex justify-between text-sm font-bold text-slate-900 pt-1">
-                  <span>Total</span>
-                  <span>₹{preview.total}</span>
-                </div>
-              </div>
-
-              {preview.needs_high_value_ack && (
-                <div className="flex items-center gap-2 p-2.5 rounded-lg bg-amber-100 text-amber-900 text-xs">
-                  <AlertTriangle className="w-4 h-4 shrink-0" />
-                  <span>
-                    {highValueAckStep
-                      ? `Final confirmation required for high-value order of ₹${preview.total}.`
-                      : "Order exceeds ₹2,000 — requires an additional explicit confirmation."}
-                  </span>
-                </div>
-              )}
-              {preview.warnings?.map((w, i) => (
-                <div key={i} className="text-xs text-amber-800 bg-amber-50 p-2 rounded">
-                  ⚠ {w}
-                </div>
-              ))}
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  disabled={busy || cartBusy}
-                  onClick={handleConfirmPlaceOrder}
-                  className="flex-1 py-2.5 rounded-lg bg-twiggy-600 hover:bg-twiggy-700 text-white text-xs font-semibold disabled:opacity-50 transition"
-                >
-                  {cartBusy
-                    ? "Placing order..."
-                    : preview.needs_high_value_ack && highValueAckStep
-                    ? `Confirm ₹${preview.total} and Place Order`
-                    : "Confirm and Place Order"}
-                </button>
-                <button
-                  type="button"
-                  disabled={busy || cartBusy}
-                  onClick={() => {
-                    setPreview(null);
-                    setHighValueAckStep(false);
-                    setNotice(null);
-                  }}
-                  className="px-4 py-2.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50"
-                >
-                  Cancel
-                </button>
-              </div>
-            </div>
-          )}
-
-          {lastPlacedOrder && (
-            <div className="rounded-xl border border-emerald-300 bg-emerald-50 p-4 space-y-2.5">
-              <div className="flex items-center gap-2 text-emerald-800">
-                <CheckCircle2 className="w-5 h-5 shrink-0" />
-                <div>
-                  <div className="text-sm font-bold">Order placed successfully!</div>
-                  <div className="text-xs text-emerald-700">
-                    Order #{lastPlacedOrder.order_id.slice(0, 8)} · {lastPlacedOrder.restaurant_name} · ETA{" "}
-                    {lastPlacedOrder.eta_minutes} min
-                  </div>
-                </div>
-              </div>
-              <div className="text-xs text-emerald-900">
-                {(lastPlacedOrder.items ?? []).map((i) => `${i.quantity}× ${i.name}`).join(", ")} ·{" "}
-                <span className="font-semibold">₹{lastPlacedOrder.total}</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => handleTrackOrderClick(lastPlacedOrder.order_id)}
-                className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition"
-              >
-                Track Order
-              </button>
-            </div>
-          )}
-
-          {notice && (
-            <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs">{notice}</div>
-          )}
-
-          {inCall &&
-            voiceState === "thinking" &&
-            (messages.length === 0 || messages[messages.length - 1].role !== "assistant" || Boolean(messages[messages.length - 1].content)) && (
-              <div className="flex justify-start">
-                <div className="rounded-2xl px-4 py-3 text-sm bg-slate-50 text-slate-800 border border-slate-200 shadow-sm">
-                  <CookingIndicator />
-                </div>
-              </div>
-            )}
-
+          {messageListNode}
+          {previewCardNode}
+          {lastPlacedOrderNode}
+          {noticeBannerNode}
           <div ref={endRef} />
         </div>
 
-        {inCall && (
-          <VoiceCallBar
-            conversationId={conversationId}
-            stopSignal={voiceStopSignal}
-            onUserTranscript={handleVoiceTranscript}
-            onGenieEvent={handleVoiceGenieEvent}
-            onVoiceAudioBlob={handleVoiceAudioBlob}
-            onTurnLockChange={handleVoiceTurnLock}
-            onStateChange={handleVoiceStateChange}
-            onEnd={handleVoiceEnd}
-            onError={handleVoiceError}
-          />
-        )}
-
-        {pendingReplaceCard && (
-          <div className="mx-3 mb-2 p-3 rounded-xl bg-amber-50 border border-amber-300 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="text-amber-900">
-              Your cart has items from <span className="font-semibold">{cart?.restaurant_name || "another restaurant"}</span>. Replace cart with{" "}
-              <span className="font-semibold">{pendingReplaceCard.dish.name}</span> from{" "}
-              <span className="font-semibold">{pendingReplaceCard.restaurantName}</span>?
-            </div>
-            <div className="flex gap-2 shrink-0">
-              <button
-                type="button"
-                disabled={cartBusy}
-                onClick={() => handleAddDishCard(pendingReplaceCard, true)}
-                className="px-3 py-1.5 rounded-lg bg-twiggy-500 hover:bg-twiggy-600 text-white font-semibold disabled:opacity-50"
-              >
-                Replace cart
-              </button>
-              <button
-                type="button"
-                disabled={cartBusy}
-                onClick={() => setPendingReplaceCard(null)}
-                className="px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 font-medium hover:bg-amber-100"
-              >
-                Keep cart
-              </button>
-            </div>
-          </div>
-        )}
-
-        {error && (
-          <div className="mx-3 mb-2 p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs flex items-center justify-between gap-2">
-            <span>{error}</span>
-            <button type="button" onClick={() => setError(null)} className="text-red-500 hover:text-red-800 font-semibold">
-              ×
-            </button>
-          </div>
-        )}
+        {pendingReplaceCard && <div className="mx-3 mb-2">{replaceCartBannerNode}</div>}
+        {error && <div className="mx-3 mb-2">{errorBannerNode}</div>}
 
         <form onSubmit={handleSubmit} className="p-3 border-t border-slate-200 flex gap-2">
           <input
@@ -1128,17 +1385,9 @@ export function ChatView({ profile }: { profile: Profile }) {
           <button
             type="button"
             disabled={busy && !inCall}
-            onClick={() => {
-              setError(null);
-              stopDictation();
-              setInCall((prev) => !prev);
-            }}
-            className={`px-3.5 py-2.5 rounded-xl text-sm font-medium flex items-center gap-1.5 border transition disabled:opacity-50 ${
-              inCall
-                ? "bg-twiggy-600 border-twiggy-600 text-white shadow-sm"
-                : "bg-orange-50 border-orange-200 text-twiggy-700 hover:bg-orange-100"
-            }`}
-            title={inCall ? "Close voice mode" : "Start voice mode"}
+            onClick={openVoiceMode}
+            className="px-3.5 py-2.5 rounded-xl text-sm font-medium flex items-center gap-1.5 border transition disabled:opacity-50 bg-orange-50 border-orange-200 text-twiggy-700 hover:bg-orange-100"
+            title="Start voice mode"
           >
             <Mic className="w-4 h-4" />
             <span className="hidden sm:inline">Voice</span>
@@ -1146,7 +1395,7 @@ export function ChatView({ profile }: { profile: Profile }) {
           <button
             type="submit"
             disabled={inputLocked || !input.trim()}
-            className="px-4 py-2.5 rounded-xl bg-twiggy-500 hover:bg-twiggy-600 text-white text-sm font-medium flex items-center gap-1.5 disabled:opacity-50"
+            className="px-4 py-2.5 rounded-xl bg-[#c2410c] hover:bg-[#9a3412] text-white text-sm font-medium flex items-center gap-1.5 disabled:opacity-50"
           >
             <Send className="w-4 h-4" />
             <span className="hidden sm:inline">Send</span>
@@ -1156,129 +1405,8 @@ export function ChatView({ profile }: { profile: Profile }) {
 
       {/* Right Sidebar: Live Cart + Orders */}
       <div className="space-y-4 overflow-y-auto min-h-0">
-        <div className="bg-white rounded-2xl border border-slate-200 p-4">
-          <div className="flex items-center justify-between mb-3">
-            <div className="flex items-center gap-2">
-              <ShoppingBag className="w-4 h-4 text-twiggy-600" />
-              <h2 className="text-sm font-semibold">Live Cart</h2>
-            </div>
-            {cart && cart.items.length > 0 && (
-              <button
-                type="button"
-                onClick={handleClearCart}
-                className="text-slate-400 hover:text-red-600"
-                title="Clear cart"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
-            )}
-          </div>
-
-          {!cart || cart.items.length === 0 ? (
-            <p className="text-xs text-slate-400">Your cart is empty.</p>
-          ) : (
-            <div className="space-y-3">
-              <div className="text-xs font-semibold text-slate-800">{cart.restaurant_name}</div>
-              <div className="space-y-2">
-                {cart.items.map((it) => (
-                  <div key={it.dish_id} className="flex items-center justify-between gap-2 text-xs">
-                    <div className="min-w-0 flex-1">
-                      <div className="text-slate-800 font-medium truncate">{it.name}</div>
-                      <div className="text-[11px] text-slate-400">₹{it.unit_price} each</div>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        disabled={cartBusy}
-                        onClick={() => handleUpdateQty(it.dish_id, it.quantity - 1)}
-                        className="w-6 h-6 rounded-md border border-slate-200 flex items-center justify-center text-slate-600 hover:bg-slate-100 disabled:opacity-50"
-                        title={it.quantity === 1 ? "Remove item" : "Decrease quantity"}
-                      >
-                        <Minus className="w-3 h-3" />
-                      </button>
-                      <span className="w-4 text-center font-semibold text-slate-800">{it.quantity}</span>
-                      <button
-                        type="button"
-                        disabled={cartBusy}
-                        onClick={() => handleUpdateQty(it.dish_id, it.quantity + 1)}
-                        className="w-6 h-6 rounded-md border border-slate-200 flex items-center justify-center text-slate-600 hover:bg-slate-100 disabled:opacity-50"
-                        title="Increase quantity"
-                      >
-                        <Plus className="w-3 h-3" />
-                      </button>
-                    </div>
-                    <div className="w-12 text-right font-semibold text-slate-900 shrink-0">
-                      ₹{it.line_total}
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              <div className="border-t border-slate-100 pt-2 space-y-1 text-xs">
-                <div className="flex justify-between text-slate-500">
-                  <span>Subtotal</span>
-                  <span>₹{cart.total}</span>
-                </div>
-                <div className="flex justify-between text-slate-500">
-                  <span>Delivery fee</span>
-                  <span className="text-emerald-600 font-medium">Free (₹0)</span>
-                </div>
-                <div className="flex justify-between text-slate-500">
-                  <span>Taxes</span>
-                  <span>₹0</span>
-                </div>
-                <div className="flex justify-between text-sm font-bold text-slate-900 pt-1">
-                  <span>Total</span>
-                  <span>₹{cart.total}</span>
-                </div>
-              </div>
-
-              {cart.eta_minutes && (
-                <div className="text-xs text-slate-500 flex items-center gap-1">
-                  <Clock className="w-3.5 h-3.5 text-slate-400" />
-                  Estimated delivery: {cart.eta_minutes} min
-                </div>
-              )}
-              {cart.warnings.map((w, i) => (
-                <div key={i} className="text-xs text-amber-700 bg-amber-50 p-2 rounded">
-                  {w}
-                </div>
-              ))}
-              {!preview && (
-                <button
-                  type="button"
-                  disabled={busy || cartBusy}
-                  onClick={handleProceedToCheckout}
-                  className="w-full py-2.5 rounded-lg bg-twiggy-500 hover:bg-twiggy-600 text-white text-xs font-semibold transition disabled:opacity-50 shadow-sm"
-                >
-                  {cartBusy ? "Preparing preview..." : "Proceed to Checkout"}
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-
-        <div ref={ordersRef} className="space-y-3">
-          <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500 px-1">Recent Orders</h2>
-          {orders.length === 0 ? (
-            <div className="bg-white rounded-2xl border border-slate-200 p-4 text-xs text-slate-400">
-              No orders placed yet.
-            </div>
-          ) : (
-            orders.slice(0, 5).map((o) => (
-              <div
-                key={o.order_id}
-                className={
-                  highlightedOrderId === o.order_id
-                    ? "rounded-xl ring-2 ring-emerald-400 transition"
-                    : ""
-                }
-              >
-                <OrderTracker order={o} onCancel={handleCancelOrder} />
-              </div>
-            ))
-          )}
-        </div>
+        {cartCardNode}
+        {ordersListNode}
       </div>
     </div>
   );

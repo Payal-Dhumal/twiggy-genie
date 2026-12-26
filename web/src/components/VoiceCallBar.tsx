@@ -1,12 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Mic, MicOff, PhoneOff, Radio, Send, Square } from "lucide-react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { speakBrowserChunked } from "../utils/speech";
+import VoiceStage, { type PanelKey } from "./VoiceStage";
 
 export type VoiceCallState = "connecting" | "listening" | "thinking" | "speaking" | "error";
 
 interface VoiceCallBarProps {
   conversationId: string | null;
   stopSignal?: number;
+  panels: Partial<Record<PanelKey, ReactNode>>;
+  active: PanelKey;
+  onSelect: (key: PanelKey) => void;
+  cartCount?: number;
+  chat: ReactNode;
   onUserTranscript: (text: string) => void;
   onGenieEvent: (event: string, data: any) => void;
   onVoiceAudioBlob?: (blob: Blob) => void;
@@ -56,6 +61,11 @@ function downsampleToInt16(buffer: Float32Array, inputRate: number, targetRate: 
 export function VoiceCallBar({
   conversationId,
   stopSignal = 0,
+  panels,
+  active,
+  onSelect,
+  cartCount,
+  chat,
   onUserTranscript,
   onGenieEvent,
   onVoiceAudioBlob,
@@ -652,89 +662,19 @@ export function VoiceCallBar({
   }, []);
 
   return (
-    <div className="px-4 py-2.5 bg-gradient-to-r from-twiggy-600 to-orange-500 text-white flex flex-wrap items-center justify-between gap-2 shadow-sm">
-      <div className="flex items-center gap-2.5">
-        <span
-          className={`w-2.5 h-2.5 rounded-full transition-all ${
-            state === "listening"
-              ? micActive
-                ? "bg-emerald-300 ring-4 ring-emerald-300/60 scale-110"
-                : "bg-emerald-300 animate-pulse"
-              : state === "speaking"
-              ? "bg-white animate-pulse"
-              : "bg-orange-200"
-          }`}
-        />
-        <div className="flex items-center gap-2 text-xs font-semibold">
-          <Radio className="w-3.5 h-3.5" />
-          <span>
-            {state === "connecting"
-              ? "Connecting..."
-              : state === "thinking"
-              ? "Thinking..."
-              : state === "speaking"
-              ? "Speaking..."
-              : state === "error"
-              ? "Connection error"
-              : "Listening..."}
-          </span>
-          {state === "listening" && !muted && (
-            <span
-              className="w-12 h-1.5 rounded-full bg-white/25 overflow-hidden inline-block"
-              aria-hidden="true"
-              title="Live microphone level"
-            >
-              <span
-                className="block h-full bg-emerald-300 transition-all duration-75"
-                style={{ width: `${Math.round(micLevel * 100)}%` }}
-              />
-            </span>
-          )}
-        </div>
-      </div>
-
-      <div className="flex items-center gap-2">
-        {state === "listening" && micActive && (
-          <button
-            type="button"
-            onClick={flushUtteranceNow}
-            className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-semibold flex items-center gap-1"
-            title="Send voice prompt now"
-          >
-            <Send className="w-3 h-3" />
-            Send
-          </button>
-        )}
-        {state === "speaking" && (
-          <button
-            type="button"
-            onClick={finishPlaybackAndReactivate}
-            className="px-2.5 py-1 rounded-lg bg-white/20 hover:bg-white/30 text-white text-xs font-medium flex items-center gap-1"
-            title="Stop narration"
-          >
-            <Square className="w-3 h-3" />
-            Stop Narration
-          </button>
-        )}
-        <button
-          type="button"
-          onClick={toggleMute}
-          className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1 transition ${
-            muted ? "bg-amber-200 text-amber-900" : "bg-white/20 hover:bg-white/30 text-white"
-          }`}
-        >
-          {muted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
-          {muted ? "Unmute" : "Mute"}
-        </button>
-        <button
-          type="button"
-          onClick={handleEnd}
-          className="px-3 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold flex items-center gap-1"
-        >
-          <PhoneOff className="w-3.5 h-3.5" />
-          End
-        </button>
-      </div>
-    </div>
+    <VoiceStage
+      phase={state}
+      level={micLevel}
+      muted={muted}
+      panels={panels}
+      active={active}
+      onSelect={onSelect}
+      cartCount={cartCount}
+      chat={chat}
+      onToggleMute={toggleMute}
+      onEnd={handleEnd}
+      onSend={state === "listening" && micActive ? flushUtteranceNow : undefined}
+      onStop={state === "speaking" ? finishPlaybackAndReactivate : undefined}
+    />
   );
 }
