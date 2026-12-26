@@ -164,8 +164,9 @@ def clean_text_for_speech(text: str) -> str:
     cleaned = re.sub(r"^\s*(?:\d+\.|[-*•])\s+", "", cleaned, flags=re.M)
     cleaned = re.sub(r"\(\s*(?:dish|restaurant|id)?\s*[RD]\d{3,4}\s*\)", "", cleaned, flags=re.I)
     cleaned = re.sub(r"\b[RD]\d{3,4}\b", "", cleaned)
-    cleaned = re.sub(r"₹\s*(\d)", r"rupees \1", cleaned)
+    cleaned = re.sub(r"₹\s*(\d+(?:,\d+)*(?:\.\d+)?)", r"\1 rupees", cleaned)
     cleaned = cleaned.replace("₹", " rupees ")
+    cleaned = re.sub(r"\bmins?\b", "minutes", cleaned, flags=re.I)
     cleaned = cleaned.replace("_", " ")
     cleaned = _EMOJI_RE.sub(" ", cleaned)
     cleaned = re.sub(r"[*_`#]+", "", cleaned)
@@ -469,20 +470,28 @@ async def synthesize_with_fallback_async(text: str) -> tuple[bytes | None, str, 
         _inflight.pop(mkey, None)
 
 
-async def synthesize_routed_async(text: str) -> tuple[bytes | None, str, bool, LangDetection]:
+async def synthesize_routed_async(
+    text: str,
+    *,
+    force_lang: str | None = None,
+) -> tuple[bytes | None, str, bool, LangDetection]:
     """Primary: Sarvam Bulbul v4 Flash (Hindi, English & Hinglish).
 
-    Fallback chain on Sarvam error or missing key:
-    1. Cartesia Sonic (Hindi & English)
-    2. For pure English (`en`): mesm-tts (~3.4 MB) -> Piper -> browser `speechSynthesis` (`en-IN`).
-    3. For Hinglish / Hindi (`hinglish` | `hi-latn` | `hi`): browser `speechSynthesis` (`en-IN` | `hi-IN`).
+    When `force_lang` is `"en"` / `"en-IN"` (e.g., user spoke English), Sarvam is
+    always called with `language_code="en-IN"` so prices, totals, and times are
+    spoken in English even when Indian dish names appear.
     """
     spoken = clean_text_for_speech(text)
     det = detect_language(spoken)
     if not spoken:
         return None, "browser", False, det
 
-    lang_code = "hi-IN" if det.lang in ("hi", "hi-latn", "hinglish") else "en-IN"
+    if force_lang and force_lang.lower().startswith("en"):
+        lang_code = "en-IN"
+    elif force_lang and force_lang.lower().startswith("hi"):
+        lang_code = "hi-IN"
+    else:
+        lang_code = "hi-IN" if det.lang in ("hi", "hi-latn", "hinglish") else "en-IN"
 
     # 1. Primary: Sarvam Bulbul v4 Flash
     if sarvam_tts_available():

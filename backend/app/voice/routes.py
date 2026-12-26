@@ -210,13 +210,19 @@ async def voice_ws(websocket: WebSocket):
                 await unlock_and_listen()
                 return
 
-            # Keep status in `thinking` (shimmer animation) while preparing language-routed TTS audio
-            spoken_wav, active_tts, cache_hit, tts_det = await tts.synthesize_routed_async(reply_text)
+            # Keep status in `thinking` while preparing language-routed TTS audio.
+            # When the user spoke English, force `en-IN` so prices, totals & times are always spoken in English.
+            force_tts_lang = "en-IN" if det.lang == "en" else None
+            spoken_wav, active_tts, cache_hit, tts_det = await tts.synthesize_routed_async(
+                reply_text,
+                force_lang=force_tts_lang,
+            )
+            effective_locale = force_tts_lang or tts_det.tts_locale
             logger.info(
                 "Voice TTS ready: engine=%s lang=%s locale=%s cache=%s bytes=%d",
                 active_tts,
                 tts_det.lang,
-                tts_det.tts_locale,
+                effective_locale,
                 "HIT" if cache_hit else "MISS",
                 len(spoken_wav) if spoken_wav else 0,
             )
@@ -229,8 +235,8 @@ async def voice_ws(websocket: WebSocket):
                 {
                     "type": "tts_start",
                     "engine": active_tts,
-                    "lang": tts_det.lang,
-                    "locale": tts_det.tts_locale,
+                    "lang": "en" if force_tts_lang == "en-IN" else tts_det.lang,
+                    "locale": effective_locale,
                     "text": reply_text,
                 }
             )
@@ -272,7 +278,10 @@ async def voice_ws(websocket: WebSocket):
     if not conversation_id and not has_existing_history:
         greeting = "Hi! I'm Genie. What would you like to eat today?"
         turn_locked = True
-        greet_wav, greet_engine, _cache_hit, greet_det = await tts.synthesize_routed_async(greeting)
+        greet_wav, greet_engine, _cache_hit, greet_det = await tts.synthesize_routed_async(
+            greeting,
+            force_lang="en-IN",
+        )
         await send_json({"type": "genie_event", "event": "token", "data": {"text": greeting}})
         await send_json({"type": "genie_event", "event": "done", "data": {"conversation_id": conversation_id}})
         await send_json(

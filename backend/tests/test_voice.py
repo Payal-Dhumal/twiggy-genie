@@ -13,7 +13,7 @@ def test_clean_text_for_speech():
     assert "D0011" not in out
     assert "★" not in out
     assert "http://" not in out
-    assert "rupees 126" in out
+    assert "126 rupees" in out
     assert "tree nut" in out
     assert "menu" in out
 

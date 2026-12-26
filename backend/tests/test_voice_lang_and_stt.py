@@ -92,6 +92,20 @@ async def test_tts_routed_prefers_sarvam_and_falls_back_cleanly(monkeypatch):
         assert det.lang == "en"
         mock_eng.assert_called_once()
 
+    # 5. force_lang="en-IN" forces Sarvam en-IN even if Indian dish names appear
+    monkeypatch.setenv("SARVAM_API_KEY", "test-sarvam-key")
+    monkeypatch.setenv("TTS_PROVIDER", "sarvam")
+    with patch.object(tts, "synthesize_sarvam_wav", return_value=b"RIFF_EN") as mock_sarvam_en:
+        wav, engine, _hit, _det = await tts.synthesize_routed_async(
+            "Rasmalai costs 126 rupees and arrives in 35 mins.",
+            force_lang="en-IN",
+        )
+        assert wav == b"RIFF_EN"
+        assert engine == "sarvam"
+        mock_sarvam_en.assert_called_once()
+        assert mock_sarvam_en.call_args.kwargs["language_code"] == "en-IN"
+        assert "35 minutes" in mock_sarvam_en.call_args.args[0]
+
 
 def _make_loud_pcm(duration_s: float = 0.5, sample_rate: int = 16000) -> bytes:
     t = np.linspace(0, duration_s, int(sample_rate * duration_s), endpoint=False)
