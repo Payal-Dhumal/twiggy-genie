@@ -132,10 +132,19 @@ def test_confirmation_invariants(db: Session):
 def test_high_value_exact_2000_vs_2001(db: Session):
     """Invariant 4: exactly ₹2,000 passes normally; ₹2,001 requires acknowledged_total."""
     user, _ = create_eval_user_and_token(db, diet="nonveg", allergens=[], city="Bengaluru")
-    # Create/modify a test dish temporarily with exact price 2000 and restore after
+    # Create/modify a test dish temporarily with exact price 1999, 2000, and 2001 and restore after
     dish = _find_open_dish(db, "Bengaluru")
     orig_price = dish.price
     try:
+        dish.price = 1999
+        db.commit()
+        service.add_to_cart(db, user, AddToCartInput(dish_id=dish.id, quantity=1, mode="set"))
+        p1999 = service.preview_order(db, user)
+        assert p1999.total == 1999
+        assert p1999.needs_high_value_ack is False
+        placed_1999 = service.place_order(db, user, PlaceOrderInput(confirmation_id=p1999.confirmation_id))
+        assert placed_1999.total == 1999
+
         dish.price = 2000
         db.commit()
         service.add_to_cart(db, user, AddToCartInput(dish_id=dish.id, quantity=1, mode="set"))
@@ -234,4 +243,30 @@ def test_light_dinner_excludes_desserts(db: Session):
     desserts = service.search_restaurants(db, user, SearchRestaurantsInput(cuisine="Desserts", limit=5))
     assert desserts.restaurants
     assert all(r.cuisine == "Desserts" for r in desserts.restaurants)
+
+
+def test_profile_update_rechecks_existing_cart(db: Session):
+    """Changing profile diet or allergens immediately surfaces conflicts in the existing cart."""
+    from backend.app.commerce.schemas import ProfileUpdateInput
+
+    user, _ = create_eval_user_and_token(db, diet="nonveg", allergens=[], city="Bengaluru")
+    peanut_dish = next(
+        d
+        for d in db.execute(
+            select(Dish)
+            .join(Restaurant, Dish.restaurant_id == Restaurant.id)
+            .where(Restaurant.city == "Bengaluru", Restaurant.is_open.is_(True), Restaurant.open_hours == "10:00-23:00")
+        ).scalars()
+        if "peanut" in (d.allergens_json or [])
+    )
+    service.add_to_cart(db, user, AddToCartInput(dish_id=peanut_dish.id, quantity=1))
+    before = service.view_cart(db, user)
+    assert not any("conflicts with your updated diet/allergens" in w for w in before.warnings)
+
+    service.update_profile(db, user, ProfileUpdateInput(allergens=["peanut"]))
+    after = service.view_cart(db, user)
+    assert any("conflicts with your updated diet/allergens" in w for w in after.warnings)
+    with pytest.raises(errors.CommerceError) as exc:
+        service.preview_order(db, user)
+    assert exc.value.code == errors.ALLERGEN_CONFLICT
 

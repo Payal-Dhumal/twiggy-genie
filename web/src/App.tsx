@@ -1,16 +1,17 @@
 import { useEffect, useState } from "react";
-import { LogOut, MessageSquare, User as UserIcon, Utensils } from "lucide-react";
+import { ClipboardList, LogOut, MessageSquare, User as UserIcon, Utensils } from "lucide-react";
 import { api } from "./api";
 import { AuthView } from "./components/AuthView";
 import { ChatView } from "./components/ChatView";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { OrdersView } from "./components/OrdersView";
 import { ProfileView } from "./components/ProfileView";
 import type { Profile } from "./types";
 
 export default function App() {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [loading, setLoading] = useState(true);
-  const [tab, setTab] = useState<"chat" | "profile">("chat");
+  const [tab, setTab] = useState<"chat" | "orders" | "profile">("chat");
 
   useEffect(() => {
     api
@@ -18,6 +19,15 @@ export default function App() {
       .then(setProfile)
       .catch(() => setProfile(null))
       .finally(() => setLoading(false));
+  }, []);
+
+  useEffect(() => {
+    const onUnauthorized = () => {
+      setProfile(null);
+      setTab("chat");
+    };
+    window.addEventListener("twiggy:unauthorized", onUnauthorized);
+    return () => window.removeEventListener("twiggy:unauthorized", onUnauthorized);
   }, []);
 
   const logout = async () => {
@@ -60,6 +70,16 @@ export default function App() {
           </button>
           <button
             type="button"
+            onClick={() => setTab("orders")}
+            className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition focus:outline-none focus:ring-2 focus:ring-orange-500 ${
+              tab === "orders" ? "bg-orange-50 text-[#c2410c]" : "text-slate-600 hover:bg-slate-100"
+            }`}
+          >
+            <ClipboardList className="w-3.5 h-3.5" />
+            Orders
+          </button>
+          <button
+            type="button"
             onClick={() => setTab("profile")}
             className={`min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition focus:outline-none focus:ring-2 focus:ring-orange-500 ${
               tab === "profile" ? "bg-orange-50 text-[#c2410c]" : "text-slate-600 hover:bg-slate-100"
@@ -84,6 +104,8 @@ export default function App() {
         <ErrorBoundary>
           {tab === "chat" ? (
             <ChatView profile={profile} />
+          ) : tab === "orders" ? (
+            <OrdersView />
           ) : (
             <ProfileView profile={profile} onUpdated={(p) => setProfile(p)} />
           )}

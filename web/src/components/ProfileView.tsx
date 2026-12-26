@@ -26,6 +26,29 @@ export function ProfileView({
   const [newLabel, setNewLabel] = useState("Cursor / MCP");
   const [createdToken, setCreatedToken] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copiedConfig, setCopiedConfig] = useState(false);
+
+  const mcpUrl = `${window.location.origin}/mcp`;
+  const mcpConfigSnippet = JSON.stringify(
+    {
+      mcpServers: {
+        twiggy: {
+          url: mcpUrl,
+          headers: {
+            Authorization: `Bearer ${createdToken || "<YOUR_TOKEN>"}`,
+          },
+        },
+      },
+    },
+    null,
+    2
+  );
+
+  const copyConfig = async () => {
+    await navigator.clipboard.writeText(mcpConfigSnippet);
+    setCopiedConfig(true);
+    setTimeout(() => setCopiedConfig(false), 1800);
+  };
 
   useEffect(() => {
     api.listTokens().then(setTokens).catch(() => {});
@@ -83,6 +106,7 @@ export function ProfileView({
   };
 
   return (
+    <div className="h-full overflow-y-auto">
     <div className="max-w-3xl mx-auto p-4 sm:p-6 space-y-6">
       <div className="bg-white rounded-2xl border border-slate-200 p-6">
         <h2 className="text-lg font-semibold mb-4">Profile & Safety Preferences</h2>
@@ -246,7 +270,27 @@ export function ProfileView({
             </div>
           ))}
         </div>
+
+        <div className="mt-5 pt-4 border-t border-slate-200 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+              MCP Client Config Snippet
+            </h3>
+            <button
+              type="button"
+              onClick={copyConfig}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              {copiedConfig ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+              {copiedConfig ? "Copied" : "Copy JSON"}
+            </button>
+          </div>
+          <pre className="p-3 rounded-lg bg-slate-900 text-slate-100 text-[11px] overflow-x-auto leading-relaxed">
+            {mcpConfigSnippet}
+          </pre>
+        </div>
       </div>
+    </div>
     </div>
   );
 }

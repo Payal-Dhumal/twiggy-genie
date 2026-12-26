@@ -244,6 +244,17 @@ export function ChatView({ profile }: { profile: Profile }) {
   const [highValueAckStep, setHighValueAckStep] = useState(false);
   const [lastPlacedOrder, setLastPlacedOrder] = useState<Order | null>(null);
   const [highlightedOrderId, setHighlightedOrderId] = useState<string | null>(null);
+  const [suggestionChips, setSuggestionChips] = useState<string[]>([
+    "Spicy veg under ₹300 in 30 mins",
+    "Find me a high-rated biryani",
+    "Something light for dinner",
+  ]);
+  const [usual, setUsual] = useState<{
+    found: boolean;
+    restaurant_name?: string;
+    is_open?: boolean;
+    items: Array<{ dish_id: string; name: string; price: number }>;
+  } | null>(null);
   const [inCall, setInCall] = useState(false);
   const [voicePanel, setVoicePanel] = useState<PanelKey>("dishes");
   const [voiceDishes, setVoiceDishes] = useState<FoodCardItem[]>([]);
@@ -268,7 +279,19 @@ export function ChatView({ profile }: { profile: Profile }) {
   useEffect(() => {
     api.getCart().then(setCart).catch(() => {});
     api.listOrders().then(setOrders).catch(() => {});
+    api.getUsualOrder().then(setUsual).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    api
+      .getSuggestions(profile.city)
+      .then((res) => {
+        if (Array.isArray(res.chips) && res.chips.length > 0) {
+          setSuggestionChips(res.chips.filter((c) => c.toLowerCase() !== "my usual"));
+        }
+      })
+      .catch(() => {});
+  }, [profile.city]);
 
   // Push live updates over SSE (Bug 4: no setInterval polling)
   const hasActiveOrder = orders.some(
@@ -1152,11 +1175,24 @@ export function ChatView({ profile }: { profile: Profile }) {
             Your diet and allergen limits are enforced in server code on every search, cart change, and order.
           </p>
           <div className="mt-4 flex flex-wrap gap-2 justify-center">
-            {[
-              "Spicy veg under ₹300 in 30 mins",
-              "Find me a high-rated biryani",
-              "Something light for dinner",
-            ].map((s) => (
+            {usual?.found && usual.is_open && usual.items.length > 0 && usual.restaurant_name && (
+              <button
+                key="usual"
+                type="button"
+                onClick={() =>
+                  sendTurn({
+                    message: `Order my usual from ${usual.restaurant_name}: ${usual.items
+                      .slice(0, 2)
+                      .map((it) => it.name)
+                      .join(", ")}`,
+                  })
+                }
+                className="text-xs px-3 py-1.5 rounded-full border border-orange-300 bg-orange-50 text-[#c2410c] font-medium hover:bg-orange-100 transition"
+              >
+                Your usual from {usual.restaurant_name}?
+              </button>
+            )}
+            {suggestionChips.map((s) => (
               <button
                 key={s}
                 type="button"

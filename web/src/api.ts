@@ -21,6 +21,9 @@ async function jsonFetch<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
   });
   if (!res.ok) {
+    if (res.status === 401 && !path.startsWith("/api/auth/")) {
+      window.dispatchEvent(new CustomEvent("twiggy:unauthorized"));
+    }
     let msg = `Request failed (${res.status})`;
     let code: string | undefined;
     try {
@@ -84,6 +87,21 @@ export const api = {
           : { confirmation_id }
       ),
     }),
+  getSuggestions: (city: string) =>
+    jsonFetch<{ city: string; meal_period: string; weather: unknown; chips: string[]; context_line: string }>(
+      `/api/suggestions?city=${encodeURIComponent(city)}`
+    ),
+  getUsualOrder: () =>
+    jsonFetch<{
+      found: boolean;
+      restaurant_id?: string;
+      restaurant_name?: string;
+      order_count?: number;
+      is_open?: boolean;
+      open_hours?: string;
+      items: Array<{ dish_id: string; name: string; price: number; veg_type: string; order_count: number }>;
+      blocked: Array<{ dish_id: string; name: string; reason: string }>;
+    }>("/api/orders/usual"),
   listOrders: () => jsonFetch<Order[]>("/api/orders"),
   cancelOrder: (orderId: string) =>
     jsonFetch<{ order_id: string; status: string }>(`/api/orders/${orderId}/cancel`, { method: "POST" }),

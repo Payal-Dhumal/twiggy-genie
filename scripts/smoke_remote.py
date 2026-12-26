@@ -59,12 +59,12 @@ async def run_smoke(base_url: str) -> dict[str, Any]:
     if not search["ok"]:
         raise RuntimeError(f"search_restaurants failed: {search}")
     restaurants = search["data"].get("restaurants") or []
-    open_rest = next((r for r in restaurants if r.get("is_open") and r.get("dishes")), None)
+    open_rest = next((r for r in restaurants if r.get("is_open") and r.get("matching_dishes")), None)
     if not open_rest:
         summary["steps"]["note"] = "No open restaurants at current IST time; skipping add/preview/place/track/cancel."
         return summary
 
-    dish_id = open_rest["dishes"][0]["dish_id"]
+    dish_id = open_rest["matching_dishes"][0]["id"]
     summary["steps"]["search_restaurants"] = f"found {len(restaurants)} (picked {open_rest['name']})"
 
     add = await client.call_tool("add_to_cart", {"dish_id": dish_id, "quantity": 1})

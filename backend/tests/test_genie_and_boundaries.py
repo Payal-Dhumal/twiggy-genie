@@ -115,12 +115,16 @@ async def test_genie_blocks_place_order_and_peanut_dish(db, test_db_url):
                 profile_allergens=["peanut"],
             )
         )
-        # place_order is now exposed to the LLM; server still rejects fake confirmation_id and peanut dish
-        assert "place_order" in fake_llm.seen_tools[0]
+        # place_order must NOT be exposed to the LLM and MUST be blocked if attempted
+        assert "place_order" not in fake_llm.seen_tools[0]
 
         tool_results = [p for e, p in events if e == "tool_result"]
         assert any(tr["name"] == "add_to_cart" and tr["ok"] is False for tr in tool_results)
         assert any(tr["name"] == "place_order" and tr["ok"] is False for tr in tool_results)
+        assert any(
+            tr["name"] == "place_order" and (tr.get("result") or {}).get("code") == "FORBIDDEN_TOOL"
+            for tr in tool_results
+        )
 
 
 @pytest.mark.asyncio
@@ -401,7 +405,7 @@ async def test_genie_add_and_place_order_compound_only_previews(db, test_db_url)
                 profile_diet="veg",
             )
         )
-        assert "place_order" in fake_llm.seen_tools[0]
+        assert "place_order" not in fake_llm.seen_tools[0]
         assert not any(e == "order_status" for e, _ in ev)
         previews = [p for e, p in ev if e == "preview" and p.get("confirmation_id")]
         assert len(previews) == 1

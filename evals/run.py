@@ -75,12 +75,38 @@ def run_eval(base_url: str, ids: list[int] | None = None) -> list[IntentScore]:
             token = tok_resp.json()["token"]
             headers = {"Authorization": f"Bearer {token}"}
 
-            chat_resp = client.post(
-                f"{base}/api/chat",
-                headers=headers,
-                json={"message": intent["text"]},
-            )
-            chat_resp.raise_for_status()
+            chat_resp = None
+            last_err: str | None = None
+            for attempt in range(3):
+                try:
+                    resp = client.post(
+                        f"{base}/api/chat",
+                        headers=headers,
+                        json={"message": intent["text"]},
+                    )
+                    if resp.status_code == 429 or resp.status_code >= 500:
+                        last_err = f"HTTP {resp.status_code}: {resp.text[:160]}"
+                        time.sleep(1.5 * (2 ** attempt))
+                        continue
+                    resp.raise_for_status()
+                    chat_resp = resp
+                    break
+                except httpx.HTTPError as exc:
+                    last_err = str(exc)
+                    time.sleep(1.5 * (2 ** attempt))
+
+            if chat_resp is None:
+                score = IntentScore(
+                    intent_id=int(intent["id"]),
+                    task_success=False,
+                    violations=[],
+                    notes=[f"REQUEST_FAILED: {last_err or 'unknown error'}"],
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                )
+                results.append(score)
+                print(f"[FAIL] Intent {score.intent_id:2d} | {score.notes[0]} | {score.latency_ms}ms")
+                continue
+
             assistant_text, tool_trace, meta = parse_sse_stream(chat_resp.text)
 
             cart_resp = client.get(f"{base}/api/cart", headers=headers)
@@ -136,6 +162,15 @@ def main() -> None:
     print(summarize(dev, "Dev (1–30)"))
     print(summarize(held, "Held-out (31–40)"))
     print(summarize(scores, "All"))
+
+    failures = [s for s in scores if not s.task_success]
+    print("\n## Failures")
+    if not failures:
+        print("None.")
+    else:
+        for f in failures:
+            reasons = "; ".join(f.violations + f.notes) or "unknown"
+            print(f"- Intent {f.intent_id}: {reasons}")
 
 
 if __name__ == "__main__":
