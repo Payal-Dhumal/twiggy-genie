@@ -43,7 +43,7 @@ _HAS_DISCOVERY_OR_ADD_RE = re.compile(
     r"\b(add|put|include|get me|i want|find|search|show|suggest|recommend|make it|change|remove|delete|replace)\b",
     re.I,
 )
-FORBIDDEN_LLM_TOOLS: set[str] = set()
+FORBIDDEN_LLM_TOOLS: set[str] = {"place_order"}
 
 
 def _sse(event: str, payload: dict[str, Any]) -> str:
@@ -586,23 +586,42 @@ async def run_genie_turn(
     for _step in range(MAX_TOOL_CALLS + 1):
         t_llm = time.monotonic()
         step_chunks: list[str] = []
-        try:
-            resp: LLMResponse | None = None
-            stream_fn = getattr(llm, "stream_complete", None)
-            if callable(stream_fn):
-                async for item in stream_fn(llm_messages, openai_tools):
-                    if isinstance(item, str):
-                        step_chunks.append(item)
-                    else:
-                        resp = item
-                if resp is None:
-                    resp = LLMResponse(content="".join(step_chunks))
-            else:
-                resp = await llm.complete(llm_messages, openai_tools)
-        except Exception as exc:
-            err_msg = f"LLM request failed: {exc}"
+        resp: LLMResponse | None = None
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            step_chunks = []
+            resp = None
+            try:
+                stream_fn = getattr(llm, "stream_complete", None)
+                if callable(stream_fn):
+                    async for item in stream_fn(llm_messages, openai_tools):
+                        if isinstance(item, str):
+                            step_chunks.append(item)
+                        else:
+                            resp = item
+                    if resp is None:
+                        resp = LLMResponse(content="".join(step_chunks))
+                else:
+                    resp = await llm.complete(llm_messages, openai_tools)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                msg_low = str(exc).lower()
+                is_retryable = any(
+                    tok in msg_low for tok in ("timeout", "timed out", "429", "rate limit", "502", "503", "504", "connection")
+                )
+                # Only retry if no user-visible tokens were emitted and it's a transient error
+                if attempt < 2 and is_retryable:
+                    await asyncio.sleep(0.5 * (2 ** attempt))
+                    continue
+                break
+        if last_exc is not None or resp is None:
+            err_msg = f"LLM request failed: {last_exc}"
             yield _sse("error", {"code": "LLM_ERROR", "message": err_msg})
-            yield _finish_assistant("Sorry, I ran into an issue reaching the AI model. Please try again.")
+            yield _finish_assistant(
+                "Sorry, the AI service is temporarily busy or timed out. Please try again in a moment."
+            )
             return
         llm_total_ms += int((time.monotonic() - t_llm) * 1000)
         total_input_tokens += resp.input_tokens

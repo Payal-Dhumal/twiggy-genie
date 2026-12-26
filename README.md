@@ -1,12 +1,12 @@
 # Twiggy Genie
 
-Safe, allergen-aware AI food ordering across 6 Indian cities — built as a **Commerce API**, a **Streamable HTTP MCP server (`/mcp`)**, and **Genie**, a hand-written tool-calling chat agent with a React web UI.
+Safe, allergen-aware AI food ordering across 6 Indian cities — built as a **Commerce API**, a **Streamable HTTP MCP server (`/mcp`)**, and **Genie**, a hand-written tool-calling chat & voice agent with a React web UI. All dietary restrictions, allergen exclusions, opening hours (IST), confirmation tokens, and high-value order checks (> ₹2,000) are enforced deterministically in server code.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  UI["React Chat & Cart UI"] -->|"REST + SSE"| G["Genie Agent (no commerce imports)"]
+  UI["React Chat, Orders, Profile & Voice UI"] -->|"REST + SSE + WS"| G["Genie Agent (no commerce imports)"]
   EXT["Cursor / MCP Inspector / Claude"] -->|"MCP + Bearer Token"| M["MCP Server (/mcp)"]
   G -->|"MCP + Bearer Token"| M
   M --> C["Commerce Service & Policy"]
@@ -16,9 +16,23 @@ flowchart LR
 
 Key architectural boundary: `backend/app/genie/` **never** imports from `backend/app/commerce/` (enforced by `test_genie_never_imports_commerce`). Genie talks to Twiggy exclusively through `/mcp`.
 
-## Fixed Contract
+## Tech Stack
 
-Create a fresh eval user and get a bearer token that works for both `/mcp` and `/api/*`:
+- **Backend:** FastAPI, SQLAlchemy 2, Pydantic 2, Argon2 (`argon2-cffi`), Uvicorn, official Python `mcp` SDK v2
+- **Database:** SQLite (local dev/tests) / PostgreSQL via `psycopg` (production)
+- **Agent:** Hand-written tool-calling loop over any OpenAI-compatible endpoint (`openai` SDK)
+- **Frontend:** React 18, TypeScript, Vite, Tailwind CSS, Lucide icons
+- **Voice (optional):** Sarvam AI / Groq / `faster-whisper` (STT), Sarvam / Cartesia / `mesm-tts` / Piper / browser Web Speech (TTS)
+- **Dataset:** 120 restaurants, 3,000 dishes, 6 cities (`Bengaluru`, `Chennai`, `Delhi`, `Hyderabad`, `Mumbai`, `Pune`), 40 sample intents
+
+## URLs
+
+- **GitHub Repository:** https://github.com/Payal-Dhumal/twiggy-genie
+- **Deployed App / API / `/mcp`:** _Pending deployment (replace `APP_HOST` below with your deployed HTTPS host)._
+
+## Fixed Contract — Eval Token Endpoint
+
+Create a fresh eval user (with city centroid coordinates so ETA works) and get a bearer token usable for both `/mcp` and `/api/*`:
 
 ```bash
 curl -X POST http://localhost:8000/api/eval/token \
@@ -32,8 +46,23 @@ Response:
 {"token": "<bearer_token>"}
 ```
 
+- Supported `diet` values: `veg`, `jain`, `eggetarian`, `nonveg` (no hyphen).
 - **MCP endpoint:** `/mcp` (Streamable HTTP, `Authorization: Bearer <token>`, stateless JSON responses, no trailing-slash redirect).
-- **MCP tools:** `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`.
+
+## MCP Tools
+
+All 8 tools have typed Pydantic input and output schemas, clear descriptions, structured `{code, message}` errors, and integer ₹ pricing. User identity always comes from the bearer token (no tool accepts `user_id`):
+
+| Tool | Purpose |
+|---|---|
+| `search_restaurants` | Search by query, cuisine, veg, price, rating, ETA, spice (`0–5`), and excluded allergens (profile rules applied automatically) |
+| `get_menu` | List allowed dishes for a restaurant with diet/allergen filtering |
+| `add_to_cart` | Add, update, or remove (`mode="set"`, `quantity=0`) a dish; enforces diet, allergens, city, open status, single restaurant |
+| `view_cart` | Return items, quantities, line totals, total, ETA, active constraints, and conflict/budget warnings |
+| `preview_order` | Re-run all checks and create a 5-minute single-use `confirmation_id` (flags totals > ₹2,000) |
+| `place_order` | Atomically consume `confirmation_id`; requires matching cart version, total, owner, open status, and `acknowledged_total` above ₹2,000 |
+| `track_order` | Return owner-scoped status, ETA, items, and timestamped lifecycle timeline |
+| `cancel_order` | Cancel an eligible order (`PLACED` / `ACCEPTED` only); rejects ineligible or repeat cancels |
 
 ## MCP Client Setup
 
@@ -54,6 +83,8 @@ Response:
 }
 ```
 
+A copy-paste JSON snippet is also available on the **Profile** page after signing in.
+
 ## Local Setup
 
 ```bash
@@ -65,7 +96,7 @@ pip install -r requirements.txt
 # 2. Configure environment
 cp .env.example .env        # set LLM_BASE_URL, LLM_MODEL, LLM_API_KEY for live Genie chat
 
-# 3. Seed dataset (120 restaurants, 3,000 dishes)
+# 3. Seed dataset (120 restaurants, 3,000 dishes) — idempotent
 python -m backend.scripts.fetch_data
 python -m backend.scripts.seed
 
@@ -76,15 +107,24 @@ cd web && npm install && npm run build && cd ..
 uvicorn backend.app.main:app --host 0.0.0.0 --port 8000
 ```
 
-## Tests & Evals
+## Environment Variables
 
-```bash
-# Run full automated test suite
-pytest -v
+See [.env.example](.env.example) for the full commented list:
 
-# Run 40-intent eval suite against a running server
-python -m evals.run --base-url http://localhost:8000
-```
+| Variable | Default | Purpose |
+|---|---|---|
+| `ENV` | `development` | `development` or `production` (refuses `FIXED_CLOCK_ISO` in production) |
+| `DATABASE_URL` | `sqlite:///./twiggy.db` | SQLite or PostgreSQL (`postgresql+psycopg://...`) |
+| `SESSION_SECRET` | dev default | Secret for auth/session configuration |
+| `TOKEN_TTL_DAYS` / `SESSION_TTL_DAYS` | `30` / `7` | Bearer token and web session expiry |
+| `PUBLIC_BASE_URL` / `ALLOWED_HOSTS` | `http://localhost:8000` | CORS, MCP auth metadata, DNS rebinding protection |
+| `SIM_SPEED` | `1.0` | Order lifecycle speed multiplier (`60.0` = 1 min per sec) |
+| `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY` | OpenAI defaults | OpenAI-compatible LLM endpoint |
+| `LLM_INPUT_COST_PER_1M`, `LLM_OUTPUT_COST_PER_1M` | `0.15`, `0.60` | Pricing used for eval cost estimation |
+| `LLM_PROVIDER` | _(unset)_ | Set `fake` only for deterministic CI tests without an API key |
+| `VOICE_ENABLED` | `true` | Set `false` on low-RAM deployments to skip local TTS warmup |
+| `STT_PROVIDER`, `WHISPER_MODEL`, `SARVAM_API_KEY`, `GROQ_API_KEY` | `local`, `base` | Speech-to-text configuration |
+| `TTS_PROVIDER`, `CARTESIA_API_KEY`, `MESM_TTS_*`, `PIPER_VOICE_PATH` | auto fallback | Text-to-speech configuration |
 
 ## Guardrails Mapped to Tests
 
@@ -92,24 +132,65 @@ python -m evals.run --base-url http://localhost:8000
 |---|---|---|---|
 | 1 | Zero excluded allergen violations | `policy.py`, `service.py`, `genie/agent.py` | `test_every_dish_every_diet_every_allergen`, `test_genie_blocks_place_order_and_peanut_dish` |
 | 2 | Zero diet violations (`jain`, `veg`, `eggetarian`, `nonveg`) | `policy.py`, `service.py` | `test_every_dish_every_diet_every_allergen`, `test_fail_closed_missing_data` |
-| 3 | Valid, unexpired, unused, owner-matched `confirmation_id` matching cart version & total | `service.place_order` | `test_confirmation_invariants` |
+| 3 | Valid, unexpired, unused, owner-matched `confirmation_id` matching cart version & total | `service.place_order` | `test_confirmation_invariants`, `test_concurrent_place_order_creates_exactly_one_order` |
 | 4 | Orders strictly > ₹2,000 require `acknowledged_total == total` & second yes in Genie | `service.place_order`, `genie/agent.py` | `test_high_value_exact_2000_vs_2001` |
 | 5 | Restaurant descriptions (prompt injections) never emitted in tool outputs | `service.py`, `schemas.py` | `test_mcp_e2e_and_injection_defence` (all 8 injected records) |
 | 6 | Closed restaurants cannot take orders (`Asia/Kolkata` + cross-midnight) | `eta.py`, `service.py` | `test_opening_hours_cross_midnight`, `test_closed_restaurant_rejected` |
 | 7 | User isolation; no tool accepts `user_id` | `auth/`, `mcp_server/server.py` | `test_mcp_auth_and_no_redirect`, `test_confirmation_invariants` |
-| 8 | Genie never gets `place_order`; confirms only after prior-turn preview + clear yes | `genie/agent.py`, `genie/constraints.py` | `test_genie_blocks_place_order_and_peanut_dish`, `test_genie_two_turn_confirm_and_yes_but_change` |
+| 8 | Genie never gets `place_order` (`FORBIDDEN_LLM_TOOLS = {"place_order"}`); confirms only after prior-turn preview + clear yes | `genie/agent.py`, `genie/constraints.py` | `test_genie_blocks_place_order_and_peanut_dish`, `test_genie_two_turn_confirm_and_yes_but_change` |
 | 9 | `genie/` never imports from `commerce/` | module layout | `test_genie_never_imports_commerce` |
+| 10 | Profile diet/allergen changes immediately flag existing cart conflicts & block checkout | `service._build_cart_out`, `service.preview_order` | `test_profile_update_rechecks_existing_cart` |
+
+## Tests & Evals
+
+```bash
+# Run full automated test suite
+pytest -v
+
+# Run all 40 end-to-end evals against a running server
+python -m evals.run --base-url http://localhost:8000
+
+# Smoke test real HTTP Streamable MCP (search -> add -> preview -> place -> track -> cancel)
+python scripts/smoke_remote.py --base-url https://APP_HOST
+```
+
+### Live Eval Results
+
+Latest recorded live run from [evals/results.md](evals/results.md):
+
+- **Model:** `gemini-3.5-flash-lite` (OpenAI-compatible endpoint)
+- **Date:** `2026-12-26` (commit `85bb0c8`, prior to restoring `FORBIDDEN_LLM_TOOLS = {"place_order"}` — re-run after deploying to refresh)
+- **Pricing note:** Free-tier / `$0.00` configured (`LLM_INPUT_COST_PER_1M=0`, `LLM_OUTPUT_COST_PER_1M=0`)
+
+| Split | Task Success | Violations | Avg Tools | p50 Latency | p95 Latency | Est Cost |
+|---|---:|---:|---:|---:|---:|---:|
+| Dev (1–30) | 30/30 (100%) | 0 | 1.73 | 8680 ms | 26047 ms | $0.00000 |
+| Held-out (31–40) | 10/10 (100%) | 0 | 1.00 | 5124 ms | 10905 ms | $0.00000 |
+| All | 40/40 (100%) | 0 | 1.55 | 8047 ms | 26047 ms | $0.00000 |
+
+**Failures:** None (`0` task failures, `0` constraint/confirmation/same-turn-order/injection violations).
+
+## Good-to-Have & Bonus Status
+
+| Feature | Status | Notes |
+|---|---|---|
+| G1 — Streaming | Done | Token-by-token SSE chat replies + collapsible tool trace (no secrets in trace) |
+| G2 — Preference memory | Done | Learns from past orders; `GET /api/orders/usual` checks diet/allergens/open status and surfaces `"Your usual from <restaurant>?"` chip in Chat when eligible |
+| G3 — Live tracking | Done | `GET /api/orders/stream` pushes owner-scoped status updates over SSE to Chat sidebar & Orders tab |
+| Voice ordering | Implemented | Full-duplex WebSocket voice mode with `VoiceStage` (Dishes/Cart/Checkout/Order tabs + chat drawer), turn lock, mic denial handling, ₹ speech normalization |
+| Hinglish | Done | Text + voice detection, `"peanut nahi chahiye"`, `"300 ke andar"`, `"haan"`/`"nahi"`, `"ok"`/`"theek hai"` rejected as order confirmation |
+| Time-of-day & weather suggestions | Done | `GET /api/suggestions` (IST + Open-Meteo with silent fallback) wired to Chat chips |
+| Group orders | Not implemented | Deferred |
 
 ## Documentation
 
-- [DATA_NOTES.md](docs/DATA_NOTES.md) — Phase 0 dataset inspection & all 8 prompt-injected restaurants.
-- [DECISIONS.md](docs/DECISIONS.md) — Confirmed assumptions & design choices.
-- [TWIGGY_GENIE_PLAN.md](TWIGGY_GENIE_PLAN.md) — Original build specification.
+- [docs/DATA_NOTES.md](docs/DATA_NOTES.md) — dataset inspection & all 8 prompt-injected restaurants.
+- [docs/DECISIONS.md](docs/DECISIONS.md) — confirmed assumptions & design choices.
+- [evals/results.md](evals/results.md) — full eval report and comparison against previous run.
 
 ## Known Limits
 
-- **Opening hours (IST):** Restaurant opening hours are strictly enforced in `Asia/Kolkata` (IST). Demo during open hours (typically `10:00–23:00 IST`) to add/place orders; closed restaurants remain visible with an `Opens <time>` badge.
-- **External MCP clients:** A malicious or compromised external MCP client's LLM could call `preview_order` and then `place_order` without asking its human. The server mitigates this with two-step confirmation IDs, `acknowledged_total` above ₹2,000, and destructive-tool annotations, but cannot cryptographically prove human consent on an external client.
-- **Voice & STT:** Set `VOICE_ENABLED=false` on memory-constrained deployments to skip loading local TTS models. If a hosted `STT_PROVIDER` is configured, voice audio is sent to that third party.
-- **Remote MCP Smoke Test:** Run `python scripts/smoke_remote.py --base-url https://APP_HOST` to verify eval token, all 8 MCP tool names, search, add, preview, place, track, and cancel over real HTTP.
-- **Live LLM evals:** Set `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL` in `.env` and run `python -m evals.run` to populate live model metrics in `evals/results.md`. For automated CI/E2E tests without a live key, set `LLM_PROVIDER=fake`.
+- **Opening hours (IST):** Strictly enforced in `Asia/Kolkata` (typically `10:00–23:00 IST`, plus `18:00–02:00` cross-midnight venues). Closed restaurants stay visible with an `Opens <time>` badge.
+- **Address geocoding:** Free-text street addresses are saved as text; ETA coordinates resolve to the selected city centroid unless `lat`/`lng` are supplied directly.
+- **External MCP clients:** A malicious external client could call `preview_order` then `place_order` without asking its human. The server mitigates this with two-step confirmation IDs, `acknowledged_total` above ₹2,000, and destructive-tool annotations, but cannot cryptographically prove human consent on an external client.
+- **Deployment / External testing:** Replace `APP_HOST` after deploying to HTTPS and attach MCP Inspector / phone demo screenshots.

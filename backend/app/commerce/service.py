@@ -416,6 +416,11 @@ def _build_cart_out(db: Session, user: User, profile: Profile, cart: Cart) -> Ca
         dish = ci.dish or db.get(Dish, ci.dish_id)
         if dish is None:
             continue
+        pol = policy.check_dish(dish, eff_diet, eff_allergens)
+        if not pol.ok:
+            warnings.append(
+                f"{policy.sanitize_name(dish.name, 120)} conflicts with your updated diet/allergens: {pol.reason}"
+            )
         line_total = int(dish.price) * int(ci.quantity)
         total += line_total
         max_prep = max(max_prep, int(dish.prep_minutes))

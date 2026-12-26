@@ -12,7 +12,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     VOICE_ENABLED=${VOICE_ENABLED}
 
-COPY requirements.txt ./
+COPY requirements.txt requirements-voice.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY backend/ ./backend/
@@ -21,7 +21,10 @@ COPY evals/ ./evals/
 COPY docs/ ./docs/
 COPY --from=web-builder /app/web/dist ./web/dist
 
-RUN if [ "$VOICE_ENABLED" = "true" ]; then python backend/scripts/download_voice_models.py || true; fi
+RUN if [ "$VOICE_ENABLED" = "true" ]; then \
+      pip install --no-cache-dir -r requirements-voice.txt && \
+      python backend/scripts/download_voice_models.py || true; \
+    fi
 
 EXPOSE 8000
 CMD ["sh", "-c", "python backend/scripts/seed.py && uvicorn backend.app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
