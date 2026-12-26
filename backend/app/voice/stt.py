@@ -166,15 +166,21 @@ def transcribe_pcm16(pcm_bytes: bytes, sample_rate: int = 16000) -> str:
     """
     if not pcm_bytes or len(pcm_bytes) < sample_rate // 2:  # < 0.25s audio
         return ""
-    import numpy as np
+    import array
+    import math
 
     trimmed = pcm_bytes[: len(pcm_bytes) - (len(pcm_bytes) % 2)]
-    audio = np.frombuffer(trimmed, dtype=np.int16).astype(np.float32) / 32768.0
+    samples = array.array("h")
+    samples.frombytes(trimmed)
+    n_samples = len(samples)
+    if n_samples == 0:
+        return ""
 
-    # Quick RMS check to skip pure silence without dropping short real speech
-    rms = float(np.sqrt(np.mean(audio * audio)))
+    # Quick RMS check in stdlib to skip pure silence without requiring numpy for hosted STT
+    mean_sq = sum((s / 32768.0) ** 2 for s in samples) / float(n_samples)
+    rms = math.sqrt(mean_sq)
     if rms < 0.005:
-        logger.info("STT skipped: near-silence audio (rms=%.5f, duration=%.2fs)", rms, len(audio) / float(sample_rate))
+        logger.info("STT skipped: near-silence audio (rms=%.5f, duration=%.2fs)", rms, n_samples / float(sample_rate))
         return ""
 
     provider = get_stt_provider()
@@ -200,6 +206,9 @@ def transcribe_pcm16(pcm_bytes: bytes, sample_rate: int = 16000) -> str:
                 logger.warning("Groq STT failed, falling back to local: %s", exc)
 
     # Local fallback: Faster-Whisper (tiny.en, int8)
+    import numpy as np
+
+    audio = np.frombuffer(trimmed, dtype=np.int16).astype(np.float32) / 32768.0
     if sample_rate != 16000 and len(audio) > 1:
         duration = len(audio) / float(sample_rate)
         target_len = max(1, int(round(duration * 16000)))
