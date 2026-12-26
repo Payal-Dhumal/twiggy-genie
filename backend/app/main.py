@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import mimetypes
 from pathlib import Path
+
+mimetypes.add_type("application/wasm", ".wasm")
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -75,6 +78,11 @@ def create_app() -> FastAPI:
     assets_dir = WEB_DIST_DIR / "assets"
     if assets_dir.exists():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    # Serve TEN VAD WebAssembly assets when present
+    vad_dir = WEB_DIST_DIR / "vad"
+    if vad_dir.exists():
+        app.mount("/vad", StaticFiles(directory=str(vad_dir)), name="vad")
 
     # Serve SPA root & known client-side pages (avoiding catch-all that would swallow GET /mcp)
     def _serve_index():

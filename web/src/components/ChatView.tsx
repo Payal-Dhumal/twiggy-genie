@@ -228,7 +228,13 @@ function ToolTraceBlock({ trace }: { trace: ToolTraceItem[] }) {
   );
 }
 
-export function ChatView({ profile }: { profile: Profile }) {
+export function ChatView({
+  profile,
+  onOrderPlaced,
+}: {
+  profile: Profile;
+  onOrderPlaced?: (orderId: string) => void;
+}) {
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
@@ -395,6 +401,10 @@ export function ChatView({ profile }: { profile: Profile }) {
               const rest = prev.filter((x) => x.order_id !== o.order_id);
               return [o, ...rest];
             });
+            setLastPlacedOrder(o);
+            setHighlightedOrderId(o.order_id);
+            setPreview(null);
+            onOrderPlaced?.(o.order_id);
           } else {
             api.listOrders().then(setOrders).catch(() => {});
           }
@@ -516,7 +526,12 @@ export function ChatView({ profile }: { profile: Profile }) {
       setPreview(null);
       setHighValueAckStep(false);
       setLastPlacedOrder(placed);
-      if (inCall) setVoicePanel("order");
+      setHighlightedOrderId(placed.order_id);
+      if (inCall) {
+        setVoicePanel("order");
+      } else {
+        onOrderPlaced?.(placed.order_id);
+      }
       setOrders((prev) => {
         const rest = prev.filter((x) => x.order_id !== placed.order_id);
         return [placed, ...rest];
@@ -676,7 +691,11 @@ export function ChatView({ profile }: { profile: Profile }) {
         break;
       case "order_status":
         if (data && Array.isArray(data.timeline) && Array.isArray(data.items)) {
-          setOrders((prev) => [data as Order, ...prev.filter((x) => x.order_id !== data.order_id)]);
+          const placed = data as Order;
+          setOrders((prev) => [placed, ...prev.filter((x) => x.order_id !== placed.order_id)]);
+          setLastPlacedOrder(placed);
+          setHighlightedOrderId(placed.order_id);
+          setPreview(null);
         } else {
           api.listOrders().then(setOrders).catch(() => {});
         }

@@ -33,3 +33,66 @@
   color: transparent;
   animation: text-shine 2.2s linear infinite;
 }
+
+@keyframes voice-orb-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes voice-orb-breathe {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scale(1.16);
+    opacity: 0.2;
+  }
+}
+
+@keyframes voice-orb-ripple {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.65;
+  }
+  100% {
+    transform: scale(1.62);
+    opacity: 0;
+  }
+}
+
+@keyframes voice-eq-bar {
+  0%, 100% {
+    transform: scaleY(0.32);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.voice-orb-spin {
+  animation: voice-orb-spin 2.2s linear infinite;
+}
+
+.voice-orb-breathe {
+  animation: voice-orb-breathe 2.6s ease-in-out infinite;
+}
+
+.voice-orb-ripple {
+  animation: voice-orb-ripple 1.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.voice-eq-bar {
+  transform-origin: center;
+  animation: voice-eq-bar 0.85s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .voice-orb-spin,
+  .voice-orb-breathe,
+  .voice-orb-ripple,
+  .voice-eq-bar {
+    animation: none;
+  }
+}

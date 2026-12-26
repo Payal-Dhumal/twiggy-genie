@@ -12,6 +12,7 @@ export default function App() {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<"chat" | "orders" | "profile">("chat");
+  const [highlightOrderId, setHighlightOrderId] = useState<string | null>(null);
 
   useEffect(() => {
     api
@@ -103,9 +104,15 @@ export default function App() {
       <main className="flex-1 min-h-0 overflow-hidden">
         <ErrorBoundary>
           {tab === "chat" ? (
-            <ChatView profile={profile} />
+            <ChatView
+              profile={profile}
+              onOrderPlaced={(orderId) => {
+                setHighlightOrderId(orderId);
+                setTab("orders");
+              }}
+            />
           ) : tab === "orders" ? (
-            <OrdersView />
+            <OrdersView highlightOrderId={highlightOrderId} />
           ) : (
             <ProfileView profile={profile} onUpdated={(p) => setProfile(p)} />
           )}

@@ -1,5 +1,6 @@
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { speakBrowserChunked } from "../utils/speech";
+import { TEN_VAD_SAMPLE_RATE, TEN_VAD_DEFAULT_THRESHOLD, TenVadProcessor } from "../utils/tenVad";
 import VoiceStage, { type PanelKey } from "./VoiceStage";
 
 export type VoiceCallState = "connecting" | "listening" | "thinking" | "speaking" | "error";
@@ -21,14 +22,16 @@ interface VoiceCallBarProps {
   onError: (msg: string) => void;
 }
 
-const TARGET_SAMPLE_RATE = 16000;
+const TARGET_SAMPLE_RATE = TEN_VAD_SAMPLE_RATE;
 const BASE_SPEECH_RMS_THRESHOLD = 0.008;
 const MAX_SPEECH_RMS_THRESHOLD = 0.03;
 const MAX_NOISE_FLOOR = 0.01;
-const SILENCE_MS_TO_END = 600;
+const SILENCE_MS_TO_END = 700;
 const MIN_SPEECH_MS = 180;
 const MAX_UTTERANCE_MS = 15000;
 const STT_TIMEOUT_MS = 20000;
+const TEN_VAD_START_FRAMES = 2; // 2 consecutive 16ms frames (~32ms) prevents false triggers from clicks/bumps
+const TEN_VAD_PRE_ROLL_FRAMES = 5; // ~320ms rolling pre-roll so first syllable is never clipped
 
 function downsampleToInt16(buffer: Float32Array, inputRate: number, targetRate: number): Int16Array {
   if (inputRate === targetRate) {
@@ -78,6 +81,7 @@ export function VoiceCallBar({
   const [muted, setMuted] = useState(false);
   const [micActive, setMicActive] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
+  const [vadEngine, setVadEngine] = useState<"ten" | "rms">("ten");
 
   // Store callbacks in refs so the WebSocket + AudioContext effect never tears down on parent re-renders
   const cbRef = useRef({
@@ -147,6 +151,8 @@ export function VoiceCallBar({
   const speechStartedAtRef = useRef(0);
   const noiseFloorRef = useRef(0.003);
   const preRollRef = useRef<ArrayBufferLike[]>([]);
+  const tenVadRef = useRef<TenVadProcessor | null>(null);
+  const vadVoiceStreakRef = useRef(0);
   const closedRef = useRef(false);
   const pendingEventsRef = useRef<Array<{ event: string; data: any }>>([]);
 
@@ -161,15 +167,19 @@ export function VoiceCallBar({
     micLockedRef.current = locked;
     if (locked) {
       inSpeechRef.current = false;
+      vadVoiceStreakRef.current = 0;
       preRollRef.current = [];
       capturedBytesRef.current = 0;
       silenceLoggedRef.current = false;
+      tenVadRef.current?.resetPending();
     } else {
       // Reset adaptive floor after playback so speaker echo never raises the threshold
       noiseFloorRef.current = 0.003;
+      vadVoiceStreakRef.current = 0;
       preRollRef.current = [];
       capturedBytesRef.current = 0;
       silenceLoggedRef.current = false;
+      tenVadRef.current?.resetPending();
       clearSttTimeout();
       if (audioCtxRef.current && audioCtxRef.current.state === "suspended") {
         audioCtxRef.current.resume().catch(() => {});
@@ -249,6 +259,10 @@ export function VoiceCallBar({
       processorRef.current.onaudioprocess = null;
       processorRef.current.disconnect();
       processorRef.current = null;
+    }
+    if (tenVadRef.current) {
+      tenVadRef.current.destroy();
+      tenVadRef.current = null;
     }
     if (sourceNodeRef.current) {
       sourceNodeRef.current.disconnect();
@@ -557,6 +571,22 @@ export function VoiceCallBar({
           `[Voice] Microphone initialized (sampleRate=${audioCtx.sampleRate}Hz, label=${track?.label || "default"}, muted=${track?.muted})`
         );
 
+        // Initialize official TEN VAD WebAssembly (runs 100% client-side, ~289 KB).
+        // Falls back cleanly to adaptive RMS only if WASM cannot load.
+        try {
+          const vad = await TenVadProcessor.create(TEN_VAD_DEFAULT_THRESHOLD);
+          if (closedRef.current) {
+            vad.destroy();
+            return;
+          }
+          tenVadRef.current = vad;
+          setVadEngine("ten");
+          console.info("[Voice] TEN VAD (WASM) initialized successfully");
+        } catch (vadErr) {
+          setVadEngine("rms");
+          console.warn("[Voice] TEN VAD unavailable, falling back to RMS VAD:", vadErr);
+        }
+
         processor.onaudioprocess = (e) => {
           if (closedRef.current || micLockedRef.current || userMutedRef.current) return;
           if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
@@ -569,25 +599,45 @@ export function VoiceCallBar({
           const rms = Math.sqrt(sumSq / input.length);
           const now = performance.now();
 
-          // Update live mic level meter ~10 Hz so user sees mic input immediately
-          if (now - lastLevelUpdateRef.current > 100) {
+          // Update live mic level meter ~15 Hz so orb waveform feels responsive
+          if (now - lastLevelUpdateRef.current > 65) {
             lastLevelUpdateRef.current = now;
             setMicLevel(Math.min(1, rms * 18));
           }
 
-          // Adaptive noise floor with upper cap so loud echo/bumps can never lock out speech
-          if (!inSpeechRef.current) {
-            const nextFloor = noiseFloorRef.current * 0.92 + rms * 0.08;
-            noiseFloorRef.current = Math.min(MAX_NOISE_FLOOR, nextFloor);
-          }
-          const dynamicThreshold = Math.min(
-            MAX_SPEECH_RMS_THRESHOLD,
-            Math.max(BASE_SPEECH_RMS_THRESHOLD, noiseFloorRef.current * 2.2)
-          );
-
           const pcm16 = downsampleToInt16(input, audioCtx.sampleRate, TARGET_SAMPLE_RATE);
 
-          if (rms > dynamicThreshold) {
+          let speechFrameDetected = false;
+          let maxProb = 0;
+          const tenVad = tenVadRef.current;
+
+          if (tenVad) {
+            const frames = tenVad.processChunk(pcm16);
+            for (const f of frames) {
+              if (f.probability > maxProb) maxProb = f.probability;
+              if (f.isVoice) {
+                vadVoiceStreakRef.current += 1;
+                if (vadVoiceStreakRef.current >= TEN_VAD_START_FRAMES) {
+                  speechFrameDetected = true;
+                }
+              } else {
+                vadVoiceStreakRef.current = 0;
+              }
+            }
+          } else {
+            // Adaptive RMS fallback if TEN VAD WASM failed to initialize
+            if (!inSpeechRef.current) {
+              const nextFloor = noiseFloorRef.current * 0.92 + rms * 0.08;
+              noiseFloorRef.current = Math.min(MAX_NOISE_FLOOR, nextFloor);
+            }
+            const dynamicThreshold = Math.min(
+              MAX_SPEECH_RMS_THRESHOLD,
+              Math.max(BASE_SPEECH_RMS_THRESHOLD, noiseFloorRef.current * 2.2)
+            );
+            speechFrameDetected = rms > dynamicThreshold;
+          }
+
+          if (speechFrameDetected) {
             if (!inSpeechRef.current) {
               inSpeechRef.current = true;
               silenceLoggedRef.current = false;
@@ -595,7 +645,9 @@ export function VoiceCallBar({
               capturedBytesRef.current = 0;
               setMicActive(true);
               console.info(
-                `[Voice] Speech detected (rms=${rms.toFixed(4)}, threshold=${dynamicThreshold.toFixed(4)})`
+                tenVad
+                  ? `[Voice] TEN VAD speech start (prob=${maxProb.toFixed(3)}, rms=${rms.toFixed(4)})`
+                  : `[Voice] RMS VAD speech start (rms=${rms.toFixed(4)})`
               );
               // Flush pre-roll frames so the first syllable isn't clipped
               for (const buf of preRollRef.current) {
@@ -614,9 +666,11 @@ export function VoiceCallBar({
             const elapsedMs = now - speechStartedAtRef.current;
             const silenceMs = now - lastVoiceAtRef.current;
 
-            if (silenceMs >= 400 && !silenceLoggedRef.current) {
+            if (silenceMs >= 450 && !silenceLoggedRef.current) {
               silenceLoggedRef.current = true;
-              console.info(`[Voice] Silence detected (silenceMs=${Math.round(silenceMs)}, elapsedMs=${Math.round(elapsedMs)})`);
+              console.info(
+                `[Voice] Silence detected (silenceMs=${Math.round(silenceMs)}, elapsedMs=${Math.round(elapsedMs)})`
+              );
             } else if (silenceMs < 200) {
               silenceLoggedRef.current = false;
             }
@@ -626,6 +680,7 @@ export function VoiceCallBar({
                 submitUtterance("silence");
               } else {
                 inSpeechRef.current = false;
+                vadVoiceStreakRef.current = 0;
                 setMicActive(false);
                 capturedBytesRef.current = 0;
               }
@@ -633,9 +688,9 @@ export function VoiceCallBar({
               submitUtterance("max_duration");
             }
           } else {
-            // Keep ~250 ms rolling pre-roll while idle
+            // Keep ~320 ms rolling pre-roll while idle
             preRollRef.current.push(pcm16.buffer);
-            if (preRollRef.current.length > 4) {
+            if (preRollRef.current.length > TEN_VAD_PRE_ROLL_FRAMES) {
               preRollRef.current.shift();
             }
           }
@@ -665,6 +720,8 @@ export function VoiceCallBar({
     <VoiceStage
       phase={state}
       level={micLevel}
+      vadActive={micActive}
+      vadEngine={vadEngine}
       muted={muted}
       panels={panels}
       active={active}

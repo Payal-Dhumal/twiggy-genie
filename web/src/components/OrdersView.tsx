@@ -4,10 +4,18 @@ import { api, subscribeOrdersStream } from "../api";
 import type { Order } from "../types";
 import { OrderTracker } from "./OrderTracker";
 
-export function OrdersView() {
+export function OrdersView({ highlightOrderId }: { highlightOrderId?: string | null } = {}) {
   const [orders, setOrders] = useState<Order[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [activeHighlight, setActiveHighlight] = useState<string | null>(highlightOrderId ?? null);
+
+  useEffect(() => {
+    if (!highlightOrderId) return;
+    setActiveHighlight(highlightOrderId);
+    const t = setTimeout(() => setActiveHighlight((cur) => (cur === highlightOrderId ? null : cur)), 4000);
+    return () => clearTimeout(t);
+  }, [highlightOrderId]);
 
   const load = () => {
     setError(null);
@@ -73,7 +81,16 @@ export function OrdersView() {
         ) : (
           <div className="space-y-3">
             {orders.map((order) => (
-              <OrderTracker key={order.order_id} order={order} onCancel={handleCancel} />
+              <div
+                key={order.order_id}
+                className={
+                  activeHighlight === order.order_id
+                    ? "rounded-2xl ring-2 ring-emerald-400 transition"
+                    : ""
+                }
+              >
+                <OrderTracker order={order} onCancel={handleCancel} />
+              </div>
             ))}
           </div>
         )}

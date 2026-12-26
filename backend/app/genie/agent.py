@@ -43,6 +43,14 @@ _HAS_DISCOVERY_OR_ADD_RE = re.compile(
     r"\b(add|put|include|get me|i want|find|search|show|suggest|recommend|make it|change|remove|delete|replace)\b",
     re.I,
 )
+_HAS_MODIFICATION_RE = re.compile(
+    r"\b(but|change|make it|remove|delete|replace|add|also|instead|extra|less|more|swap|cancel)\b",
+    re.I,
+)
+_ORDER_ITEM_REF_RE = re.compile(
+    r"\b(first|second|third|fourth|1st|2nd|3rd|4th|number\s*[1-6]|last one|that one|this one|this dish|that dish)\b",
+    re.I,
+)
 FORBIDDEN_LLM_TOOLS: set[str] = {"place_order"}
 
 
@@ -418,9 +426,11 @@ async def run_genie_turn(
             yield ev
         return
 
-    if conv.pending_confirmation_id and conv.payment_stage == "awaiting_method":
+    if conv.pending_confirmation_id and not _HAS_MODIFICATION_RE.search(message):
         chosen_method = detect_payment_method(message)
-        if chosen_method:
+        if chosen_method and (
+            conv.payment_stage == "awaiting_method" or conv.payment_method == chosen_method or len(message.split()) <= 8
+        ):
             payment_labels = {
                 "cod": "Cash on Delivery",
                 "upi": "UPI",
@@ -537,7 +547,18 @@ async def run_genie_turn(
 
     # 2b. Direct "place my order" / "checkout" / "order it with COD" fast-path:
     # NEVER auto-places in the same turn. Always creates a preview and asks for confirmation.
-    if not confirm_button and is_place_order_intent(message) and not _HAS_DISCOVERY_OR_ADD_RE.search(message):
+    # Let item-specific voice requests (e.g. "order the first one", "order masala dosa") go to the LLM so it adds + previews.
+    msg_low = message.lower()
+    mentions_seen_dish = any(
+        d.get("name") and str(d["name"]).lower() in msg_low for d in seen_dishes.values()
+    )
+    refs_specific_item = bool(_ORDER_ITEM_REF_RE.search(message)) or mentions_seen_dish
+    if (
+        not confirm_button
+        and is_place_order_intent(message)
+        and not _HAS_DISCOVERY_OR_ADD_RE.search(message)
+        and not refs_specific_item
+    ):
         async for ev in _preview_only_and_ask_confirm(use_existing_pending=False):
             yield ev
         return
