@@ -24,7 +24,6 @@ interface Props {
   phase: VoicePhase;
   level: number; // mic level, 0 to 1
   vadActive?: boolean;
-  vadEngine?: "ten" | "rms";
   muted: boolean;
   panels: Partial<Record<PanelKey, ReactNode>>;
   active: PanelKey;
@@ -267,17 +266,6 @@ export default function VoiceStage(p: Props) {
               ? "Hearing you…"
               : STATUS[p.phase]}
           </p>
-          {p.vadEngine && !off && p.phase === "listening" && (
-            <span
-              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
-                isHearing
-                  ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200"
-                  : "bg-slate-100 text-slate-500"
-              }`}
-            >
-              {p.vadEngine === "ten" ? "TEN VAD" : "RMS VAD"}
-            </span>
-          )}
         </div>
 
         {(p.onSend || p.onStop) && (
