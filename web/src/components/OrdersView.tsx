@@ -75,8 +75,8 @@ export function OrdersView({ highlightOrderId }: { highlightOrderId?: string | n
         {loading ? (
           <p className="text-sm text-slate-500">Loading order history...</p>
         ) : orders.length === 0 ? (
-          <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-sm text-slate-500">
-            No orders yet. Place your first order from the Chat tab.
+          <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-sm text-slate-400">
+            No orders yet.
           </div>
         ) : (
           <div className="space-y-3">

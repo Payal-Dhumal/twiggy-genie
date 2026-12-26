@@ -1,7 +1,7 @@
 import { useState } from "react";
-import { Utensils } from "lucide-react";
 import { api } from "../api";
 import type { Profile } from "../types";
+import { BrandLogo } from "./BrandLogo";
 
 const CITIES = ["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"];
 const DIETS = ["veg", "jain", "eggetarian", "nonveg"];
@@ -50,14 +50,8 @@ export function AuthView({ onAuth }: { onAuth: (p: Profile) => void }) {
   return (
     <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-orange-50 via-white to-amber-50 p-4">
       <div className="w-full max-w-md bg-white rounded-2xl shadow-lg border border-orange-100 p-6 sm:p-8">
-        <div className="flex items-center gap-3 mb-6">
-          <div className="w-10 h-10 rounded-xl bg-twiggy-500 text-white flex items-center justify-center">
-            <Utensils className="w-5 h-5" />
-          </div>
-          <div>
-            <h1 className="text-xl font-bold text-slate-900">Twiggy Genie</h1>
-            <p className="text-xs text-slate-500">Allergen-safe AI food ordering across 6 cities</p>
-          </div>
+        <div className="mb-6">
+          <BrandLogo size="lg" />
         </div>
 
         <div className="flex rounded-lg bg-slate-100 p-1 mb-5">

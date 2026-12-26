@@ -13,11 +13,11 @@ const TABS: Record<PanelKey, string> = {
 };
 
 const STATUS: Record<VoicePhase, string> = {
-  connecting: "Starting Genie voice…",
-  listening: "Listening — speak anytime",
-  thinking: "Genie is thinking…",
-  speaking: "Genie is speaking",
-  error: "Connection lost. Return to chat and try again.",
+  connecting: "Connecting…",
+  listening: "Listening",
+  thinking: "Thinking…",
+  speaking: "Speaking",
+  error: "Connection lost",
 };
 
 interface Props {
@@ -125,16 +125,11 @@ export default function VoiceStage(p: Props) {
           {shown ? (
             p.panels[shown]
           ) : (
-            <div className="pt-[16vh] text-center">
-              <div className="mx-auto mb-3 inline-flex items-center gap-1.5 rounded-full bg-orange-50 px-3 py-1 text-xs font-medium text-[#c2410c]">
-                Voice Assistant Ready
-              </div>
+            <div className="pt-[18vh] text-center">
               <h2 className="text-2xl font-semibold tracking-tight text-slate-900 sm:text-3xl">
                 What are you craving?
               </h2>
-              <p className="mt-2 text-sm text-slate-500">
-                Try saying “veg dosa under ₹200” or “order my last dish”.
-              </p>
+              <p className="mt-2 text-sm text-slate-400">“Veg dosa under ₹200”</p>
             </div>
           )}
         </div>

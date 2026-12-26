@@ -13,7 +13,6 @@ import {
   Plus,
   Send,
   ShoppingBag,
-  Sparkles,
   Square,
   Trash2,
   Volume2,
@@ -230,16 +229,30 @@ function ToolTraceBlock({ trace }: { trace: ToolTraceItem[] }) {
 
 export function ChatView({
   profile,
+  cart: externalCart,
+  onCartChange,
+  checkoutTrigger = 0,
   onOrderPlaced,
 }: {
   profile: Profile;
+  cart?: Cart | null;
+  onCartChange?: (c: Cart | null) => void;
+  checkoutTrigger?: number;
   onOrderPlaced?: (orderId: string) => void;
 }) {
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
-  const [cart, setCart] = useState<Cart | null>(null);
+  const [localCart, setLocalCart] = useState<Cart | null>(externalCart ?? null);
+  const cart = externalCart !== undefined ? externalCart : localCart;
+  const setCart = useCallback(
+    (next: Cart | null) => {
+      setLocalCart(next);
+      onCartChange?.(next);
+    },
+    [onCartChange]
+  );
   const [preview, setPreview] = useState<PreviewOrder | null>(null);
   const [orders, setOrders] = useState<Order[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -504,6 +517,13 @@ export function ChatView({
       setCartBusy(false);
     }
   };
+
+  useEffect(() => {
+    if (checkoutTrigger > 0) {
+      void handleProceedToCheckout();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [checkoutTrigger]);
 
   const handleConfirmPlaceOrder = async () => {
     if (!preview) return;
@@ -966,19 +986,7 @@ export function ChatView({
         </div>
 
         <div className="space-y-1 text-xs border-t border-orange-200 pt-2">
-          <div className="flex justify-between text-slate-600">
-            <span>Subtotal</span>
-            <span>₹{preview.total}</span>
-          </div>
-          <div className="flex justify-between text-slate-600">
-            <span>Delivery charges</span>
-            <span className="text-emerald-700 font-medium">Free (₹0)</span>
-          </div>
-          <div className="flex justify-between text-slate-600">
-            <span>Taxes</span>
-            <span>₹0</span>
-          </div>
-          <div className="flex justify-between text-sm font-bold text-slate-900 pt-1">
+          <div className="flex justify-between text-sm font-bold text-slate-900">
             <span>Total</span>
             <span>₹{preview.total}</span>
           </div>
@@ -989,8 +997,8 @@ export function ChatView({
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>
               {highValueAckStep
-                ? `Final confirmation required for high-value order of ₹${preview.total}.`
-                : "Order exceeds ₹2,000 — requires an additional explicit confirmation."}
+                ? `Confirm ₹${preview.total} once more.`
+                : "Above ₹2,000 — needs a second confirmation."}
             </span>
           </div>
         )}
@@ -1113,20 +1121,8 @@ export function ChatView({
             ))}
           </div>
 
-          <div className="border-t border-slate-100 pt-2 space-y-1 text-xs">
-            <div className="flex justify-between text-slate-500">
-              <span>Subtotal</span>
-              <span>₹{cart.total}</span>
-            </div>
-            <div className="flex justify-between text-slate-500">
-              <span>Delivery fee</span>
-              <span className="text-emerald-600 font-medium">Free (₹0)</span>
-            </div>
-            <div className="flex justify-between text-slate-500">
-              <span>Taxes</span>
-              <span>₹0</span>
-            </div>
-            <div className="flex justify-between text-sm font-bold text-slate-900 pt-1">
+          <div className="border-t border-slate-100 pt-2">
+            <div className="flex justify-between text-sm font-bold text-slate-900">
               <span>Total</span>
               <span>₹{cart.total}</span>
             </div>
@@ -1150,7 +1146,7 @@ export function ChatView({
               onClick={handleProceedToCheckout}
               className="w-full py-2.5 rounded-lg bg-[#c2410c] hover:bg-[#9a3412] text-white text-xs font-semibold transition disabled:opacity-50 shadow-sm"
             >
-              {cartBusy ? "Preparing preview..." : "Proceed to Checkout"}
+              {cartBusy ? "Preparing..." : "Checkout"}
             </button>
           )}
         </div>
@@ -1185,14 +1181,8 @@ export function ChatView({
   const messageListNode = (
     <div className="space-y-4">
       {messages.length === 0 && (
-        <div className="h-full flex flex-col items-center justify-center text-center px-4 py-12 text-slate-500">
-          <div className="w-12 h-12 rounded-2xl bg-orange-50 text-twiggy-500 flex items-center justify-center mb-3">
-            <Sparkles className="w-6 h-6" />
-          </div>
-          <p className="text-sm font-medium text-slate-700">What are you craving today?</p>
-          <p className="text-xs mt-1 max-w-sm">
-            Your diet and allergen limits are enforced in server code on every search, cart change, and order.
-          </p>
+        <div className="h-full flex flex-col items-center justify-center text-center px-4 py-14 text-slate-500">
+          <p className="text-lg font-semibold text-slate-900 tracking-tight">What are you craving?</p>
           <div className="mt-4 flex flex-wrap gap-2 justify-center">
             {usual?.found && usual.is_open && usual.items.length > 0 && usual.restaurant_name && (
               <button
@@ -1284,12 +1274,6 @@ export function ChatView({
                       <Volume2 className="w-3.5 h-3.5" />
                     )}
                   </button>
-                  {m.meta?.tool_calls !== undefined && (
-                    <span className="text-[10px] text-slate-400">
-                      {m.meta.tool_calls} tools · {m.meta.latency_ms ?? 0}ms
-                      {m.meta.cost_usd ? ` · $${m.meta.cost_usd.toFixed(5)}` : ""}
-                    </span>
-                  )}
                 </div>
               )}
             </div>
@@ -1392,18 +1376,15 @@ export function ChatView({
   }
 
   return (
-    <div className="max-w-7xl mx-auto p-3 sm:p-4 grid lg:grid-cols-3 gap-4 h-[calc(100vh-4rem)]">
-      {/* Main Chat Column */}
-      <div className="lg:col-span-2 flex flex-col bg-white rounded-2xl border border-slate-200 overflow-hidden min-h-0">
-        <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Sparkles className="w-4 h-4 text-twiggy-500" />
-            <span className="font-semibold text-sm">Genie Chat</span>
-            <span className="text-xs px-2 py-0.5 rounded-full bg-orange-50 text-twiggy-700 font-medium">
+    <div className="max-w-4xl mx-auto p-3 sm:p-4 h-[calc(100vh-3.5rem)] flex flex-col">
+      <div className="flex-1 flex flex-col bg-white rounded-2xl border border-slate-200 overflow-hidden min-h-0">
+        <div className="px-4 py-2.5 border-b border-slate-100 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="text-xs px-2.5 py-0.5 rounded-full bg-orange-50 text-[#c2410c] font-medium truncate">
               {profile.city} · {profile.diet}
             </span>
             {profile.allergens.length > 0 && (
-              <span className="text-xs px-2 py-0.5 rounded-full bg-red-50 text-red-700 font-medium hidden sm:inline">
+              <span className="text-[11px] px-2 py-0.5 rounded-full bg-red-50 text-red-700 font-medium hidden sm:inline truncate">
                 no {profile.allergens.join(", ")}
               </span>
             )}
@@ -1411,7 +1392,7 @@ export function ChatView({
           <button
             type="button"
             onClick={newChat}
-            className="text-xs text-slate-500 hover:text-slate-900 font-medium"
+            className="text-xs text-slate-500 hover:text-slate-900 font-medium shrink-0"
           >
             New chat
           </button>
@@ -1428,21 +1409,22 @@ export function ChatView({
         {pendingReplaceCard && <div className="mx-3 mb-2">{replaceCartBannerNode}</div>}
         {error && <div className="mx-3 mb-2">{errorBannerNode}</div>}
 
-        <form onSubmit={handleSubmit} className="p-3 border-t border-slate-200 flex gap-2">
+        <form onSubmit={handleSubmit} className="p-3 border-t border-slate-100 flex gap-2">
           <input
             type="text"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder={inputLocked ? "Please wait for Genie to finish..." : "Ask Genie to find or order food..."}
+            placeholder={inputLocked ? "Thinking..." : "Ask or order..."}
             disabled={inputLocked}
-            className="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-twiggy-500 disabled:bg-slate-50"
+            className="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-orange-500 disabled:bg-slate-50"
           />
           <button
             type="button"
             disabled={busy && !inCall}
             onClick={openVoiceMode}
-            className="px-3.5 py-2.5 rounded-xl text-sm font-medium flex items-center gap-1.5 border transition disabled:opacity-50 bg-orange-50 border-orange-200 text-twiggy-700 hover:bg-orange-100"
-            title="Start voice mode"
+            className="px-3.5 py-2.5 rounded-xl text-sm font-medium flex items-center gap-1.5 border transition disabled:opacity-50 bg-orange-50 border-orange-200 text-[#c2410c] hover:bg-orange-100"
+            title="Voice mode"
+            aria-label="Start voice mode"
           >
             <Mic className="w-4 h-4" />
             <span className="hidden sm:inline">Voice</span>
@@ -1453,15 +1435,8 @@ export function ChatView({
             className="px-4 py-2.5 rounded-xl bg-[#c2410c] hover:bg-[#9a3412] text-white text-sm font-medium flex items-center gap-1.5 disabled:opacity-50"
           >
             <Send className="w-4 h-4" />
-            <span className="hidden sm:inline">Send</span>
           </button>
         </form>
-      </div>
-
-      {/* Right Sidebar: Live Cart + Orders */}
-      <div className="space-y-4 overflow-y-auto min-h-0">
-        {cartCardNode}
-        {ordersListNode}
       </div>
     </div>
   );
