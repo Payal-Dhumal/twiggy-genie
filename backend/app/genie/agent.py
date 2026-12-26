@@ -43,7 +43,7 @@ _HAS_DISCOVERY_OR_ADD_RE = re.compile(
     r"\b(add|put|include|get me|i want|find|search|show|suggest|recommend|make it|change|remove|delete|replace)\b",
     re.I,
 )
-FORBIDDEN_LLM_TOOLS = {"place_order"}
+FORBIDDEN_LLM_TOOLS: set[str] = set()
 
 
 def _sse(event: str, payload: dict[str, Any]) -> str:
@@ -720,6 +720,28 @@ async def run_genie_turn(
                 db.commit()
                 preview_shown_this_turn = True
                 yield _sse("preview", preview_data)
+
+            if res["ok"] and tc.name == "place_order":
+                order_data = res["data"]
+                pay_label = conv.payment_summary
+                pay_method = conv.payment_method
+                _clear_pending()
+                yield _sse("preview", {})
+                track_res, cart_res = await asyncio.gather(
+                    mcp_client.call_tool("track_order", {"order_id": order_data["order_id"]}),
+                    mcp_client.call_tool("view_cart", {}),
+                )
+                full_order = track_res["data"] if track_res["ok"] else order_data
+                record_placed_order(
+                    db,
+                    user_id,
+                    full_order,
+                    payment_method=pay_method,
+                    payment_summary=pay_label,
+                )
+                yield _sse("order_status", full_order)
+                if cart_res["ok"]:
+                    yield _sse("cart", cart_res["data"])
 
             llm_messages.append(
                 {
