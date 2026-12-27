@@ -22,8 +22,9 @@ CITY_COORDS: dict[str, tuple[float, float]] = {
     "Kolkata": (22.5726, 88.3639),
 }
 
-_weather_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_weather_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
 _CACHE_TTL_SEC = 1800.0  # 30 minutes
+_FAIL_CACHE_TTL_SEC = 600.0  # 10 minutes backoff on 429 / failure
 
 
 def get_meal_period(now_dt: datetime | None = None) -> str:
@@ -52,8 +53,10 @@ def fetch_weather_cached(
         return None
     ts = now_monotonic()
     cached = _weather_cache.get(city)
-    if cached and (ts - cached[0]) < _CACHE_TTL_SEC:
-        return cached[1]
+    if cached:
+        ttl = _CACHE_TTL_SEC if cached[1] is not None else _FAIL_CACHE_TTL_SEC
+        if (ts - cached[0]) < ttl:
+            return cached[1]
 
     lat, lng = coords
     url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lng}&current=temperature_2m,rain"
@@ -72,6 +75,7 @@ def fetch_weather_cached(
         _weather_cache[city] = (ts, data)
         return data
     except Exception:
+        _weather_cache[city] = (ts, None)
         return None
 
 

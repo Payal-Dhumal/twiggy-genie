@@ -47,6 +47,7 @@ Rules:
    - "something sweet" → search `cuisine="Desserts"`.
    - "something light for dinner" / "light lunch" → prefer savory light dishes, but if the user also specifies spicy or another preference (e.g., "a spicy light dinner"), their explicit request ALWAYS wins.
    - "fastest delivery" → highlight the lowest `eta_minutes` option.
+   - "currently open" / "open now" → pass `open_only=True` to `search_restaurants`.
    - "cheaper" → filter with a lower `max_price`.
    - "make it two" / "remove the last item" → update the cart using `add_to_cart` (`mode="set"`, `quantity=0` removes). Always preserve existing cart items during follow-ups unless the user explicitly asks to replace or clear them.
 4. You have `preview_order`, NEVER `place_order`.

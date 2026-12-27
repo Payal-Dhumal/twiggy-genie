@@ -232,12 +232,16 @@ export function ChatView({
   cart: externalCart,
   onCartChange,
   checkoutTrigger = 0,
+  onCheckoutHandled,
+  cartMutatedSeq = 0,
   onOrderPlaced,
 }: {
   profile: Profile;
   cart?: Cart | null;
   onCartChange?: (c: Cart | null) => void;
   checkoutTrigger?: number;
+  onCheckoutHandled?: () => void;
+  cartMutatedSeq?: number;
   onOrderPlaced?: (orderId: string) => void;
 }) {
   const [conversationId, setConversationId] = useState<string | null>(null);
@@ -292,6 +296,7 @@ export function ChatView({
   const voiceAsstIdRef = useRef<string | null>(null);
   const voiceTraceRef = useRef<ToolTraceItem[]>([]);
   const voiceTextRef = useRef<string>("");
+  const voicePreviewInTurnRef = useRef(false);
   const endRef = useRef<HTMLDivElement>(null);
   const ordersRef = useRef<HTMLDivElement>(null);
 
@@ -520,10 +525,19 @@ export function ChatView({
 
   useEffect(() => {
     if (checkoutTrigger > 0) {
+      onCheckoutHandled?.();
       void handleProceedToCheckout();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [checkoutTrigger]);
+
+  // Clear stale preview if the user mutated/cleared the cart from the top-right drawer
+  useEffect(() => {
+    if (cartMutatedSeq > 0) {
+      setPreview(null);
+      setHighValueAckStep(false);
+    }
+  }, [cartMutatedSeq]);
 
   const handleConfirmPlaceOrder = async () => {
     if (!preview) return;
@@ -616,6 +630,7 @@ export function ChatView({
     voiceAsstIdRef.current = asstId;
     voiceTraceRef.current = [];
     voiceTextRef.current = "";
+    voicePreviewInTurnRef.current = false;
     setMessages((prev) => [
       ...prev,
       { id: `vu-${Date.now()}`, role: "user", content: text },
@@ -626,13 +641,27 @@ export function ChatView({
   const handleVoiceGenieEvent = useCallback((eventName: string, data: any) => {
     const asstId = voiceAsstIdRef.current;
     switch (eventName) {
-      case "token":
-        if (!asstId) return;
+      case "token": {
+        let targetId = voiceAsstIdRef.current;
+        if (!targetId) {
+          // Capture initial voice greeting in the Transcript drawer
+          targetId = `va-greet-${Date.now()}`;
+          voiceAsstIdRef.current = targetId;
+          voiceTextRef.current = "";
+          voiceTraceRef.current = [];
+          const newId = targetId;
+          setMessages((prev) => [
+            ...prev,
+            { id: newId, role: "assistant", content: "", tool_trace: [] },
+          ]);
+        }
         voiceTextRef.current += data?.text ?? "";
+        const snapshot = voiceTextRef.current;
         setMessages((prev) =>
-          prev.map((m) => (m.id === asstId ? { ...m, content: voiceTextRef.current } : m))
+          prev.map((m) => (m.id === targetId ? { ...m, content: snapshot } : m))
         );
         break;
+      }
       case "tool_start":
         if (!asstId) return;
         voiceTraceRef.current = [
@@ -679,7 +708,9 @@ export function ChatView({
               setVoicePanel("dishes");
             }
           } else if (data.name === "add_to_cart" || data.name === "view_cart") {
-            setVoicePanel("cart");
+            if (!voicePreviewInTurnRef.current) {
+              setVoicePanel("cart");
+            }
           } else if (data.name === "track_order") {
             setVoicePanel("order");
           }
@@ -703,9 +734,11 @@ export function ChatView({
         break;
       case "preview":
         if (data && typeof data === "object" && data.confirmation_id && Array.isArray(data.items)) {
+          voicePreviewInTurnRef.current = true;
           setPreview(data as PreviewOrder);
           setVoicePanel("checkout");
         } else {
+          voicePreviewInTurnRef.current = false;
           setPreview(null);
         }
         break;
@@ -725,6 +758,7 @@ export function ChatView({
         setError(data?.message ?? "Voice error");
         break;
       case "done":
+        voicePreviewInTurnRef.current = false;
         if (typeof data?.conversation_id === "string") {
           setConversationId(data.conversation_id);
         }
@@ -1052,13 +1086,15 @@ export function ChatView({
         {(lastPlacedOrder.items ?? []).map((i) => `${i.quantity}× ${i.name}`).join(", ")} ·{" "}
         <span className="font-semibold">₹{lastPlacedOrder.total}</span>
       </div>
-      <button
-        type="button"
-        onClick={() => handleTrackOrderClick(lastPlacedOrder.order_id)}
-        className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition"
-      >
-        Track Order
-      </button>
+      {!inCall && (
+        <button
+          type="button"
+          onClick={() => handleTrackOrderClick(lastPlacedOrder.order_id)}
+          className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition"
+        >
+          Track Order
+        </button>
+      )}
     </div>
   ) : null;
 
@@ -1376,7 +1412,7 @@ export function ChatView({
   }
 
   return (
-    <div className="max-w-4xl mx-auto p-3 sm:p-4 h-[calc(100vh-3.5rem)] flex flex-col">
+    <div className="max-w-4xl mx-auto p-3 sm:p-4 h-full flex flex-col">
       <div className="flex-1 flex flex-col bg-white rounded-2xl border border-slate-200 overflow-hidden min-h-0">
         <div className="px-4 py-2.5 border-b border-slate-100 flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 min-w-0">

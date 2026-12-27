@@ -244,6 +244,8 @@ def search_restaurants(db: Session, user: User, params: SearchRestaurantsInput) 
     for rest in restaurants:
         rest_name_clean = policy.sanitize_name(rest.name, 120)
         rest_open = is_open_at(rest.open_hours, rest.is_open, current_dt)
+        if params.open_only and not rest_open:
+            continue
         rest_text_match = bool(effective_query_tokens) and (
             query_text in rest_name_clean.lower()
             or query_text in rest.cuisine.lower()

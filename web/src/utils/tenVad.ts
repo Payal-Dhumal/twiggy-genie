@@ -31,6 +31,7 @@ interface RawTenVADModule {
 export interface TenVadFrameResult {
   probability: number;
   isVoice: boolean;
+  rms: number;
 }
 
 function readI32(mod: RawTenVADModule, ptr: number): number {
@@ -48,11 +49,11 @@ let cachedModulePromise: Promise<RawTenVADModule> | null = null;
 async function loadTenVadModule(): Promise<RawTenVADModule> {
   if (!cachedModulePromise) {
     cachedModulePromise = (async () => {
-      // Load runtime ES module from /public/vad/ so Vite leaves the WASM assets untouched.
+      // Runtime ES module import from /public/vad/ — CSP-safe (no new Function / unsafe-eval)
       const url = "/vad/ten_vad.js";
-      const modNs = (await (new Function("u", "return import(u)")(url) as Promise<{
+      const modNs = (await import(/* @vite-ignore */ url)) as {
         default: (opts?: Record<string, unknown>) => Promise<RawTenVADModule>;
-      }>));
+      };
       const factory = modNs.default;
       const instance = await factory({
         locateFile: (file: string) => `/vad/${file}`,
@@ -73,7 +74,9 @@ export class TenVadProcessor {
   private audioPtr: number;
   private probPtr: number;
   private flagPtr: number;
-  private pending: Int16Array = new Int16Array(0);
+  // Reusable scratch buffer to avoid per-chunk Int16Array allocations
+  private scratch: Int16Array;
+  private scratchLen = 0;
   private destroyed = false;
   readonly hopSize: number;
 
@@ -90,6 +93,7 @@ export class TenVadProcessor {
     this.audioPtr = mod._malloc(hopSize * 2);
     this.probPtr = mod._malloc(4);
     this.flagPtr = mod._malloc(4);
+    this.scratch = new Int16Array(Math.max(4096, hopSize * 8));
   }
 
   static async create(
@@ -108,20 +112,34 @@ export class TenVadProcessor {
   }
 
   /**
-   * Feed arbitrary-length 16 kHz Int16 PCM samples and return one result per 256-sample frame.
+   * Feed arbitrary-length 16 kHz Int16 PCM samples and return frame-aligned
+   * TEN VAD probability, voice flag, and exact frame RMS (16 ms per frame).
    */
   processChunk(samples: Int16Array): TenVadFrameResult[] {
     if (this.destroyed || samples.length === 0) return [];
 
-    // Combine leftover tail with new samples
-    const combined = new Int16Array(this.pending.length + samples.length);
-    combined.set(this.pending, 0);
-    combined.set(samples, this.pending.length);
+    const needed = this.scratchLen + samples.length;
+    if (needed > this.scratch.length) {
+      const grown = new Int16Array(Math.max(needed, this.scratch.length * 2));
+      grown.set(this.scratch.subarray(0, this.scratchLen), 0);
+      this.scratch = grown;
+    }
+    this.scratch.set(samples, this.scratchLen);
+    this.scratchLen = needed;
 
     const results: TenVadFrameResult[] = [];
     let offset = 0;
-    while (offset + this.hopSize <= combined.length) {
-      const frame = combined.subarray(offset, offset + this.hopSize);
+    while (offset + this.hopSize <= this.scratchLen) {
+      const frame = this.scratch.subarray(offset, offset + this.hopSize);
+
+      // Compute exact frame-level RMS aligned with TEN VAD's 16 ms window
+      let sumSq = 0;
+      for (let i = 0; i < this.hopSize; i++) {
+        const s = frame[i] / 32768.0;
+        sumSq += s * s;
+      }
+      const rms = Math.sqrt(sumSq / this.hopSize);
+
       // Re-read HEAP16 in case WASM memory grew
       this.mod.HEAP16.set(frame, this.audioPtr >> 1);
       const rc = this.mod._ten_vad_process(
@@ -134,17 +152,21 @@ export class TenVadProcessor {
       if (rc === 0) {
         const probability = readF32(this.mod, this.probPtr);
         const flag = readI32(this.mod, this.flagPtr);
-        results.push({ probability, isVoice: flag === 1 });
+        results.push({ probability, isVoice: flag === 1, rms });
       }
       offset += this.hopSize;
     }
 
-    this.pending = combined.slice(offset);
+    const remaining = this.scratchLen - offset;
+    if (remaining > 0) {
+      this.scratch.copyWithin(0, offset, this.scratchLen);
+    }
+    this.scratchLen = remaining;
     return results;
   }
 
   resetPending(): void {
-    this.pending = new Int16Array(0);
+    this.scratchLen = 0;
   }
 
   destroy(): void {
@@ -159,6 +181,6 @@ export class TenVadProcessor {
     this.mod._free(this.audioPtr);
     this.mod._free(this.probPtr);
     this.mod._free(this.flagPtr);
-    this.pending = new Int16Array(0);
+    this.scratchLen = 0;
   }
 }

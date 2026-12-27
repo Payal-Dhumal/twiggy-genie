@@ -128,18 +128,22 @@ def _transcribe_sarvam(wav_bytes: bytes, api_key: str, *, mode: str | None = Non
     return _sanitize_transcript(text)
 
 
+def _local_whisper_installed() -> bool:
+    import importlib.util
+
+    return (
+        importlib.util.find_spec("faster_whisper") is not None
+        and importlib.util.find_spec("numpy") is not None
+    )
+
+
 def stt_available() -> bool:
     provider = get_stt_provider()
     if provider == "sarvam" and os.getenv("SARVAM_API_KEY", "").strip():
         return True
     if provider == "groq" and os.getenv("GROQ_API_KEY", "").strip():
         return True
-    try:
-        import faster_whisper  # noqa: F401
-
-        return True
-    except ImportError:
-        return False
+    return _local_whisper_installed()
 
 
 def _transcribe_groq(wav_bytes: bytes, api_key: str, *, prompt: str = _DEFAULT_PROMPT) -> str:
@@ -205,7 +209,11 @@ def transcribe_pcm16(pcm_bytes: bytes, sample_rate: int = 16000) -> str:
             except Exception as exc:
                 logger.warning("Groq STT failed, falling back to local: %s", exc)
 
-    # Local fallback: Faster-Whisper (tiny.en, int8)
+    # Local fallback: Faster-Whisper (only when installed)
+    if not _local_whisper_installed():
+        raise RuntimeError(
+            "Speech recognition is temporarily unavailable. Please try speaking again in a moment."
+        )
     import numpy as np
 
     audio = np.frombuffer(trimmed, dtype=np.int16).astype(np.float32) / 32768.0

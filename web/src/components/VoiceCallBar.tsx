@@ -23,19 +23,21 @@ interface VoiceCallBarProps {
 }
 
 const TARGET_SAMPLE_RATE = TEN_VAD_SAMPLE_RATE;
-const TEN_VAD_NEAR_THRESHOLD = 0.55; // Slightly tighter threshold to reject distant murmur & non-speech noise
+const TEN_VAD_NEAR_THRESHOLD = 0.55;
 const BASE_SPEECH_RMS_THRESHOLD = 0.009;
 const MAX_SPEECH_RMS_THRESHOLD = 0.024;
 const MAX_NOISE_FLOOR = 0.009;
-const NEAR_SPEAKER_PEAK_RATIO = 0.25; // Ignore distant voices quieter than 25% of the close speaker's peak
-const NEAR_SPEAKER_PEAK_CAP = 0.028; // Never lock out softer endings from the close speaker
+const NEAR_SPEAKER_PEAK_RATIO = 0.25;
+const NEAR_SPEAKER_PEAK_CAP = 0.028;
 const HIGHPASS_CUTOFF_HZ = 100; // Strip low-frequency rumble / fan / desk thumps
+const LOWPASS_ANTIALIAS_HZ = 7500; // Anti-alias filter before downsampling to 16 kHz (Nyquist 8 kHz)
 const SILENCE_MS_TO_END = 650;
 const MIN_SPEECH_MS = 180;
 const MAX_UTTERANCE_MS = 15000;
-const STT_TIMEOUT_MS = 20000;
-const TEN_VAD_START_FRAMES = 2; // 2 consecutive 16ms frames (~32ms) prevents false triggers from clicks/bumps
-const TEN_VAD_PRE_ROLL_FRAMES = 5; // ~320ms rolling pre-roll so first syllable is never clipped
+const STT_TIMEOUT_MS = 35000; // Room for cold-start STT + multi-tool LLM + TTS
+const ECHO_GUARD_MS = 200; // Ignore speaker reverb tail immediately after Genie finishes speaking
+const TEN_VAD_START_FRAMES = 2; // Leaky streak of 2 confident 16 ms frames (~32 ms)
+const PRE_ROLL_MAX_BYTES = TARGET_SAMPLE_RATE * 2 * 0.32; // Exact 320 ms at 16 kHz PCM16 (10,240 bytes)
 
 function downsampleToInt16(buffer: Float32Array, inputRate: number, targetRate: number): Int16Array {
   if (inputRate === targetRate) {
@@ -116,8 +118,10 @@ export function VoiceCallBar({
   const audioCtxRef = useRef<AudioContext | null>(null);
   const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const highPassRef = useRef<BiquadFilterNode | null>(null);
+  const lowPassRef = useRef<BiquadFilterNode | null>(null);
   const zeroGainRef = useRef<GainNode | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const workletNodeRef = useRef<AudioWorkletNode | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const lastLevelUpdateRef = useRef(0);
   const capturedBytesRef = useRef(0);
@@ -125,6 +129,8 @@ export function VoiceCallBar({
   const sttInFlightRef = useRef(false);
   const sttTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const stateRef = useRef<VoiceCallState>("connecting");
+  const mutedRef = useRef(false); // Used ONLY to pause ambient noise floor decay during mute
+  const echoGuardUntilRef = useRef(0);
 
   const transitionState = useCallback((next: VoiceCallState) => {
     if (stateRef.current !== next) {
@@ -141,6 +147,7 @@ export function VoiceCallBar({
     }
     sttInFlightRef.current = false;
   }, []);
+
   const currentAudioRef = useRef<HTMLAudioElement | null>(null);
   const currentObjectUrlRef = useRef<string | null>(null);
   const currentBufferSourceRef = useRef<AudioBufferSourceNode | null>(null);
@@ -155,6 +162,7 @@ export function VoiceCallBar({
   const noiseFloorRef = useRef(0.003);
   const utterancePeakRmsRef = useRef(0);
   const preRollRef = useRef<ArrayBufferLike[]>([]);
+  const preRollBytesRef = useRef(0);
   const tenVadRef = useRef<TenVadProcessor | null>(null);
   const vadVoiceStreakRef = useRef(0);
   const closedRef = useRef(false);
@@ -167,32 +175,31 @@ export function VoiceCallBar({
     }
   }, []);
 
-  const setTurnLock = useCallback((locked: boolean) => {
-    micLockedRef.current = locked;
-    if (locked) {
+  const clearPreRoll = useCallback(() => {
+    preRollRef.current = [];
+    preRollBytesRef.current = 0;
+  }, []);
+
+  const setTurnLock = useCallback(
+    (locked: boolean) => {
+      micLockedRef.current = locked;
       inSpeechRef.current = false;
       vadVoiceStreakRef.current = 0;
       utterancePeakRmsRef.current = 0;
-      preRollRef.current = [];
+      clearPreRoll();
       capturedBytesRef.current = 0;
       silenceLoggedRef.current = false;
       tenVadRef.current?.resetPending();
-    } else {
-      // Reset adaptive floor after playback so speaker echo never raises the threshold
-      noiseFloorRef.current = 0.003;
-      vadVoiceStreakRef.current = 0;
-      utterancePeakRmsRef.current = 0;
-      preRollRef.current = [];
-      capturedBytesRef.current = 0;
-      silenceLoggedRef.current = false;
-      tenVadRef.current?.resetPending();
-      clearSttTimeout();
-      if (audioCtxRef.current && audioCtxRef.current.state === "suspended") {
-        audioCtxRef.current.resume().catch(() => {});
+      if (!locked) {
+        clearSttTimeout();
+        if (audioCtxRef.current && audioCtxRef.current.state === "suspended") {
+          audioCtxRef.current.resume().catch(() => {});
+        }
       }
-    }
-    cbRef.current.onTurnLockChange(locked);
-  }, [clearSttTimeout]);
+      cbRef.current.onTurnLockChange(locked);
+    },
+    [clearPreRoll, clearSttTimeout]
+  );
 
   const flushPendingEvents = useCallback(() => {
     clearFallbackTimer();
@@ -240,6 +247,8 @@ export function VoiceCallBar({
     flushPendingEvents();
     stopPlayback();
     clearSttTimeout();
+    // Brief echo guard so speaker reverb tail doesn't trigger a phantom self-turn
+    echoGuardUntilRef.current = performance.now() + ECHO_GUARD_MS;
     setTurnLock(false);
     transitionState("listening");
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -247,7 +256,6 @@ export function VoiceCallBar({
     }
   }, [clearSttTimeout, flushPendingEvents, setTurnLock, stopPlayback, transitionState]);
 
-  // Allow ChatView to stop active voice narration when clicking a chat Sound button
   useEffect(() => {
     if (stopSignal > 0 && (currentBufferSourceRef.current || currentAudioRef.current || cancelBrowserSpeechRef.current)) {
       finishPlaybackAndReactivate();
@@ -261,6 +269,11 @@ export function VoiceCallBar({
     clearSttTimeout();
     stopPlayback();
     setTurnLock(false);
+    if (workletNodeRef.current) {
+      workletNodeRef.current.port.onmessage = null;
+      workletNodeRef.current.disconnect();
+      workletNodeRef.current = null;
+    }
     if (processorRef.current) {
       processorRef.current.onaudioprocess = null;
       processorRef.current.disconnect();
@@ -277,6 +290,10 @@ export function VoiceCallBar({
     if (highPassRef.current) {
       highPassRef.current.disconnect();
       highPassRef.current = null;
+    }
+    if (lowPassRef.current) {
+      lowPassRef.current.disconnect();
+      lowPassRef.current = null;
     }
     if (zeroGainRef.current) {
       zeroGainRef.current.disconnect();
@@ -306,6 +323,7 @@ export function VoiceCallBar({
   const toggleMute = useCallback(() => {
     setMuted((prev) => {
       const next = !prev;
+      mutedRef.current = next;
       // Mute the actual MediaStreamTrack so genuine silence frames flow into TEN VAD
       // (TEN VAD naturally detects the silence break instead of a mechanical mute bypass).
       if (streamRef.current) {
@@ -333,7 +351,6 @@ export function VoiceCallBar({
       console.info(`[Voice] Audio buffer generated (size=${bytes} bytes, format=pcm16/${TARGET_SAMPLE_RATE}Hz)`);
 
       if (bytes <= 0) {
-        console.info("[Voice] Empty audio buffer, returning to listening");
         capturedBytesRef.current = 0;
         return;
       }
@@ -341,7 +358,6 @@ export function VoiceCallBar({
       sttInFlightRef.current = true;
       setTurnLock(true);
       transitionState("thinking");
-      console.info("[Voice] STT request started");
       wsRef.current.send(JSON.stringify({ type: "utterance_end" }));
 
       if (sttTimeoutRef.current) clearTimeout(sttTimeoutRef.current);
@@ -370,7 +386,6 @@ export function VoiceCallBar({
 
   useEffect(() => {
     closedRef.current = false;
-    // Warm up browser voice list immediately so the female greeting picks the best voice
     if ("speechSynthesis" in window) {
       window.speechSynthesis.getVoices();
     }
@@ -385,7 +400,6 @@ export function VoiceCallBar({
       if (evt.data instanceof ArrayBuffer) {
         clearFallbackTimer();
         stopPlayback();
-        // Copy bytes before decodeAudioData detaches the buffer
         const wavCopy = evt.data.slice(0);
         const blob = new Blob([wavCopy], { type: "audio/wav" });
         cbRef.current.onVoiceAudioBlob?.(blob);
@@ -393,7 +407,6 @@ export function VoiceCallBar({
         setState("speaking");
         flushPendingEvents();
 
-        // Play via the already-unlocked AudioContext (bypasses Chrome autoplay block)
         try {
           let ctx = audioCtxRef.current || playbackCtxRef.current;
           if (!ctx || ctx.state === "closed") {
@@ -416,7 +429,6 @@ export function VoiceCallBar({
           source.start(0);
           return;
         } catch {
-          // Fallback to HTMLAudioElement if AudioContext decode/play fails
           const url = URL.createObjectURL(blob);
           currentObjectUrlRef.current = url;
           const audio = new Audio(url);
@@ -478,6 +490,7 @@ export function VoiceCallBar({
           }
           break;
         case "transcript":
+          clearSttTimeout();
           if (msg.role === "user" && msg.text) {
             cbRef.current.onUserTranscript(msg.text);
           }
@@ -492,7 +505,6 @@ export function VoiceCallBar({
         case "tts_start":
           if (msg.engine === "browser" && msg.text && "speechSynthesis" in window) {
             clearFallbackTimer();
-            // Do NOT call window.speechSynthesis.cancel() twice; speakBrowserChunked handles it with a 50ms delay
             if (currentAudioRef.current) {
               currentAudioRef.current.onended = null;
               currentAudioRef.current.onerror = null;
@@ -526,13 +538,19 @@ export function VoiceCallBar({
           if (!currentBufferSourceRef.current && !currentAudioRef.current && !cancelBrowserSpeechRef.current) {
             clearFallbackTimer();
             fallbackFlushTimerRef.current = setTimeout(() => {
-              if (!closedRef.current && !currentBufferSourceRef.current && !currentAudioRef.current && pendingEventsRef.current.length > 0) {
+              if (
+                !closedRef.current &&
+                !currentBufferSourceRef.current &&
+                !currentAudioRef.current &&
+                pendingEventsRef.current.length > 0
+              ) {
                 flushPendingEvents();
               }
             }, 300);
           }
           break;
         case "error":
+          clearSttTimeout();
           flushPendingEvents();
           cbRef.current.onError(msg.message || "Voice error");
           break;
@@ -540,16 +558,23 @@ export function VoiceCallBar({
     };
 
     ws.onerror = () => {
-      setState("error");
-      setTurnLock(false);
-      cbRef.current.onError("Could not connect voice call.");
+      if (!closedRef.current) {
+        transitionState("error");
+        setTurnLock(false);
+        cbRef.current.onError("Could not connect voice session.");
+      }
     };
 
     ws.onclose = (evt) => {
       setTurnLock(false);
-      if (!closedRef.current && evt.code === 4401) {
-        cbRef.current.onError("Please log in again to start voice mode.");
-        cbRef.current.onEnd();
+      if (!closedRef.current) {
+        if (evt.code === 4401) {
+          cbRef.current.onError("Please log in again to start voice mode.");
+          cbRef.current.onEnd();
+        } else {
+          // Unexpected disconnect — reflect error state instead of staying stuck on "Listening"
+          transitionState("error");
+        }
       }
     };
 
@@ -567,33 +592,33 @@ export function VoiceCallBar({
           return;
         }
         streamRef.current = stream;
+
         const audioCtx = new AudioContext();
         if (audioCtx.state === "suspended") {
           await audioCtx.resume().catch(() => {});
         }
         audioCtxRef.current = audioCtx;
         const source = audioCtx.createMediaStreamSource(stream);
-        // High-pass filter strips low-frequency rumble, AC/fan hum & desk bumps before TEN VAD
+
+        // Band-limit audio to human speech range (100 Hz – 7.5 kHz) before downsampling to 16 kHz
         const highPass = audioCtx.createBiquadFilter();
         highPass.type = "highpass";
         highPass.frequency.value = HIGHPASS_CUTOFF_HZ;
         highPass.Q.value = 0.7;
-        const processor = audioCtx.createScriptProcessor(2048, 1, 1);
+
+        const lowPass = audioCtx.createBiquadFilter();
+        lowPass.type = "lowpass";
+        lowPass.frequency.value = Math.min(LOWPASS_ANTIALIAS_HZ, audioCtx.sampleRate * 0.45);
+        lowPass.Q.value = 0.7;
+
         const zeroGain = audioCtx.createGain();
         zeroGain.gain.value = 0;
-        // Keep strong references in refs so Chrome never GCs the live audio graph
+
         sourceNodeRef.current = source;
         highPassRef.current = highPass;
+        lowPassRef.current = lowPass;
         zeroGainRef.current = zeroGain;
-        processorRef.current = processor;
 
-        const track = stream.getAudioTracks()[0];
-        console.info(
-          `[Voice] Microphone initialized (sampleRate=${audioCtx.sampleRate}Hz, label=${track?.label || "default"}, muted=${track?.muted})`
-        );
-
-        // Initialize official TEN VAD WebAssembly (runs 100% client-side, ~289 KB).
-        // Falls back cleanly to adaptive RMS only if WASM cannot load.
         try {
           const vad = await TenVadProcessor.create(TEN_VAD_NEAR_THRESHOLD);
           if (closedRef.current) {
@@ -603,101 +628,106 @@ export function VoiceCallBar({
           tenVadRef.current = vad;
           console.info("[Voice] TEN VAD (WASM) initialized successfully");
         } catch (vadErr) {
-          console.warn("[Voice] TEN VAD unavailable, falling back to RMS VAD:", vadErr);
+          console.warn("[Voice] TEN VAD unavailable, falling back to RMS:", vadErr);
         }
 
-        processor.onaudioprocess = (e) => {
+        const handleAudioChunk = (input: Float32Array) => {
           // Do NOT bypass on mute: muted track feeds genuine silence straight into TEN VAD.
           if (closedRef.current || micLockedRef.current) return;
           if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
 
-          const input = e.inputBuffer.getChannelData(0);
+          const now = performance.now();
+          if (now < echoGuardUntilRef.current) return;
+
           let sumSq = 0;
           for (let i = 0; i < input.length; i++) {
             sumSq += input[i] * input[i];
           }
-          const rms = Math.sqrt(sumSq / input.length);
-          const now = performance.now();
+          const chunkRms = Math.sqrt(sumSq / input.length);
 
-          // Update live mic level meter ~15 Hz so orb waveform reflects real audio energy
           if (now - lastLevelUpdateRef.current > 65) {
             lastLevelUpdateRef.current = now;
-            setMicLevel(Math.min(1, rms * 18));
+            setMicLevel(Math.min(1, chunkRms * 18));
           }
 
-          // Track ambient noise floor only when idle
-          if (!inSpeechRef.current) {
-            const nextFloor = noiseFloorRef.current * 0.92 + rms * 0.08;
+          // Do NOT decay noiseFloorRef while muted (prevents false triggers right after unmute)
+          if (!inSpeechRef.current && !mutedRef.current) {
+            const nextFloor = noiseFloorRef.current * 0.92 + chunkRms * 0.08;
             noiseFloorRef.current = Math.min(MAX_NOISE_FLOOR, nextFloor);
           }
 
-          // Near-field proximity gate: keeps focus on the closest human voice and ignores
-          // quieter background voices/TV even if they carry speech frequencies.
           const ambientGate = Math.min(
             MAX_SPEECH_RMS_THRESHOLD,
             Math.max(BASE_SPEECH_RMS_THRESHOLD, noiseFloorRef.current * 2.5)
           );
-          const proximityGate = inSpeechRef.current
-            ? Math.max(
-                ambientGate,
-                Math.min(NEAR_SPEAKER_PEAK_CAP, utterancePeakRmsRef.current * NEAR_SPEAKER_PEAK_RATIO)
-              )
-            : ambientGate;
 
           const pcm16 = downsampleToInt16(input, audioCtx.sampleRate, TARGET_SAMPLE_RATE);
 
-          let voiceClassified = false;
+          let speechDetectedInChunk = false;
+          let peakFrameRms = chunkRms;
           let maxProb = 0;
           const tenVad = tenVadRef.current;
 
           if (tenVad) {
             const frames = tenVad.processChunk(pcm16);
             for (const f of frames) {
+              const gate = inSpeechRef.current
+                ? Math.max(
+                    ambientGate,
+                    Math.min(NEAR_SPEAKER_PEAK_CAP, utterancePeakRmsRef.current * NEAR_SPEAKER_PEAK_RATIO)
+                  )
+                : ambientGate;
+
               if (f.probability > maxProb) maxProb = f.probability;
-              if (f.isVoice && f.probability >= TEN_VAD_NEAR_THRESHOLD) {
-                vadVoiceStreakRef.current += 1;
+              if (f.rms > peakFrameRms) peakFrameRms = f.rms;
+
+              const isCloseVoiceFrame =
+                f.isVoice && f.probability >= TEN_VAD_NEAR_THRESHOLD && f.rms >= gate;
+
+              if (isCloseVoiceFrame) {
+                vadVoiceStreakRef.current = Math.min(TEN_VAD_START_FRAMES, vadVoiceStreakRef.current + 1);
                 if (vadVoiceStreakRef.current >= TEN_VAD_START_FRAMES) {
-                  voiceClassified = true;
+                  speechDetectedInChunk = true;
+                  lastVoiceAtRef.current = now;
+                  if (inSpeechRef.current) {
+                    utterancePeakRmsRef.current = Math.max(f.rms, utterancePeakRmsRef.current * 0.992);
+                  }
                 }
               } else {
-                vadVoiceStreakRef.current = 0;
+                // Leaky decrement prevents a single dipped consonant from resetting speech onset
+                vadVoiceStreakRef.current = Math.max(0, vadVoiceStreakRef.current - 1);
               }
             }
           } else {
-            // Adaptive RMS fallback if TEN VAD WASM failed to initialize
-            voiceClassified = rms > ambientGate;
+            const gate = inSpeechRef.current
+              ? Math.max(
+                  ambientGate,
+                  Math.min(NEAR_SPEAKER_PEAK_CAP, utterancePeakRmsRef.current * NEAR_SPEAKER_PEAK_RATIO)
+                )
+              : ambientGate;
+            if (chunkRms >= gate) {
+              speechDetectedInChunk = true;
+              lastVoiceAtRef.current = now;
+            }
           }
 
-          // Only accept confident human speech that is loud enough to be the closest speaker
-          const speechFrameDetected = voiceClassified && rms >= proximityGate;
-
-          if (speechFrameDetected) {
-            if (!inSpeechRef.current) {
-              inSpeechRef.current = true;
-              silenceLoggedRef.current = false;
-              speechStartedAtRef.current = now;
-              utterancePeakRmsRef.current = rms;
-              capturedBytesRef.current = 0;
-              setMicActive(true);
-              console.info(
-                tenVad
-                  ? `[Voice] Close human speech start (prob=${maxProb.toFixed(3)}, rms=${rms.toFixed(4)}, gate=${proximityGate.toFixed(4)})`
-                  : `[Voice] Speech start (rms=${rms.toFixed(4)}, gate=${proximityGate.toFixed(4)})`
-              );
-              // Flush pre-roll frames so the first syllable isn't clipped
-              for (const buf of preRollRef.current) {
-                wsRef.current.send(buf);
-                capturedBytesRef.current += buf.byteLength;
-              }
-              preRollRef.current = [];
-            } else {
-              // Smoothly track closest speaker's peak loudness (fast attack, slow decay)
-              utterancePeakRmsRef.current = Math.max(
-                rms,
-                utterancePeakRmsRef.current * 0.992
-              );
+          if (speechDetectedInChunk && !inSpeechRef.current) {
+            inSpeechRef.current = true;
+            silenceLoggedRef.current = false;
+            speechStartedAtRef.current = now;
+            utterancePeakRmsRef.current = peakFrameRms;
+            capturedBytesRef.current = 0;
+            setMicActive(true);
+            console.info(
+              tenVad
+                ? `[Voice] Close human speech start (prob=${maxProb.toFixed(3)}, rms=${peakFrameRms.toFixed(4)})`
+                : `[Voice] Speech start (rms=${peakFrameRms.toFixed(4)})`
+            );
+            for (const buf of preRollRef.current) {
+              wsRef.current.send(buf);
+              capturedBytesRef.current += buf.byteLength;
             }
-            lastVoiceAtRef.current = now;
+            clearPreRoll();
           }
 
           if (inSpeechRef.current) {
@@ -730,18 +760,47 @@ export function VoiceCallBar({
               submitUtterance("max_duration");
             }
           } else {
-            // Keep ~320 ms rolling pre-roll while idle
+            // Exact byte-based 320 ms rolling pre-roll regardless of hardware sample rate
             preRollRef.current.push(pcm16.buffer);
-            if (preRollRef.current.length > TEN_VAD_PRE_ROLL_FRAMES) {
-              preRollRef.current.shift();
+            preRollBytesRef.current += pcm16.buffer.byteLength;
+            while (preRollBytesRef.current > PRE_ROLL_MAX_BYTES && preRollRef.current.length > 1) {
+              const removed = preRollRef.current.shift();
+              if (removed) preRollBytesRef.current -= removed.byteLength;
             }
           }
         };
 
         source.connect(highPass);
-        highPass.connect(processor);
-        processor.connect(zeroGain);
-        zeroGain.connect(audioCtx.destination);
+        highPass.connect(lowPass);
+
+        // Prefer off-main-thread AudioWorkletNode; fall back cleanly to ScriptProcessorNode
+        let workletReady = false;
+        if (audioCtx.audioWorklet) {
+          try {
+            await audioCtx.audioWorklet.addModule("/vad/pcm-worklet.js");
+            if (closedRef.current) return;
+            const worklet = new AudioWorkletNode(audioCtx, "pcm-capture-processor");
+            worklet.port.onmessage = (ev: MessageEvent<Float32Array>) => {
+              if (ev.data) handleAudioChunk(ev.data);
+            };
+            workletNodeRef.current = worklet;
+            lowPass.connect(worklet);
+            worklet.connect(zeroGain);
+            zeroGain.connect(audioCtx.destination);
+            workletReady = true;
+          } catch (workletErr) {
+            console.warn("[Voice] AudioWorklet unavailable, falling back to ScriptProcessor:", workletErr);
+          }
+        }
+
+        if (!workletReady) {
+          const processor = audioCtx.createScriptProcessor(2048, 1, 1);
+          processorRef.current = processor;
+          processor.onaudioprocess = (e) => handleAudioChunk(e.inputBuffer.getChannelData(0));
+          lowPass.connect(processor);
+          processor.connect(zeroGain);
+          zeroGain.connect(audioCtx.destination);
+        }
       } catch (err) {
         cbRef.current.onError(
           err instanceof Error

@@ -18,6 +18,17 @@ export default function App() {
   const [cartOpen, setCartOpen] = useState(false);
   const [cartBusy, setCartBusy] = useState(false);
   const [checkoutTrigger, setCheckoutTrigger] = useState(0);
+  const [cartMutatedSeq, setCartMutatedSeq] = useState(0);
+
+  // Close Cart drawer on Escape
+  useEffect(() => {
+    if (!cartOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setCartOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [cartOpen]);
 
   useEffect(() => {
     api
@@ -60,6 +71,7 @@ export default function App() {
     try {
       const updated = await api.setCartItem(dishId, Math.max(0, nextQty));
       setCart(updated);
+      setCartMutatedSeq((n) => n + 1);
     } catch {
       // ignore
     } finally {
@@ -72,6 +84,7 @@ export default function App() {
     try {
       const updated = await api.clearCart();
       setCart(updated);
+      setCartMutatedSeq((n) => n + 1);
     } catch {
       // ignore
     } finally {
@@ -98,7 +111,7 @@ export default function App() {
   }
 
   return (
-    <div className="h-screen overflow-hidden flex flex-col bg-slate-50">
+    <div className="h-dvh overflow-hidden flex flex-col bg-slate-50">
       <header className="h-14 bg-white border-b border-slate-200 px-4 flex items-center justify-between gap-3 shrink-0">
         <button
           type="button"
@@ -172,22 +185,23 @@ export default function App() {
 
       <main className="flex-1 min-h-0 overflow-hidden">
         <ErrorBoundary>
-          {tab === "chat" ? (
+          {/* Keep ChatView mounted across tab switches so history, preview, and active voice calls persist */}
+          <div className={tab === "chat" ? "h-full" : "hidden"}>
             <ChatView
               profile={profile}
               cart={cart}
               onCartChange={setCart}
               checkoutTrigger={checkoutTrigger}
+              onCheckoutHandled={() => setCheckoutTrigger(0)}
+              cartMutatedSeq={cartMutatedSeq}
               onOrderPlaced={(orderId) => {
                 setHighlightOrderId(orderId);
                 setTab("orders");
               }}
             />
-          ) : tab === "orders" ? (
-            <OrdersView highlightOrderId={highlightOrderId} />
-          ) : (
-            <ProfileView profile={profile} onUpdated={(p) => setProfile(p)} />
-          )}
+          </div>
+          {tab === "orders" && <OrdersView highlightOrderId={highlightOrderId} />}
+          {tab === "profile" && <ProfileView profile={profile} onUpdated={(p) => setProfile(p)} />}
         </ErrorBoundary>
       </main>
 

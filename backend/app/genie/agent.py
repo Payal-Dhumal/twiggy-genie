@@ -47,6 +47,10 @@ _HAS_MODIFICATION_RE = re.compile(
     r"\b(but|change|make it|remove|delete|replace|add|also|instead|extra|less|more|swap|cancel)\b",
     re.I,
 )
+_PAYMENT_QUESTION_RE = re.compile(
+    r"(?:\?|\b(?:can i|could i|do you|does it|is |are |will |would |how |what |which |available|accept|support|work(?:ing)?)\b)",
+    re.I,
+)
 _ORDER_ITEM_REF_RE = re.compile(
     r"\b(first|second|third|fourth|1st|2nd|3rd|4th|number\s*[1-6]|last one|that one|this one|this dish|that dish)\b",
     re.I,
@@ -426,7 +430,7 @@ async def run_genie_turn(
             yield ev
         return
 
-    if conv.pending_confirmation_id and not _HAS_MODIFICATION_RE.search(message):
+    if conv.pending_confirmation_id and not _HAS_MODIFICATION_RE.search(message) and not _PAYMENT_QUESTION_RE.search(message):
         chosen_method = detect_payment_method(message)
         if chosen_method and (
             conv.payment_stage == "awaiting_method" or conv.payment_method == chosen_method or len(message.split()) <= 8

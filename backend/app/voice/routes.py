@@ -20,7 +20,7 @@ from fastapi import APIRouter, Depends, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
 from backend.app.auth.dependencies import SESSION_COOKIE_NAME, get_current_user
-from backend.app.auth.service import issue_token, resolve_user_by_token
+from backend.app.auth.service import issue_token, resolve_user_by_token, revoke_raw_token
 from backend.app.config import get_settings
 from backend.app.db import SessionLocal
 from backend.app.genie.agent import run_genie_turn
@@ -101,7 +101,7 @@ def voice_status():
         "stt_engine": "sarvam" if stt_prov == "sarvam" and stt.stt_available() else ("faster-whisper" if stt.stt_available() else "unavailable"),
         "stt_model": stt.get_sarvam_stt_model() if stt_prov == "sarvam" else stt._model_name,
         "stt_mode": stt.get_sarvam_stt_mode() if stt_prov == "sarvam" else None,
-        "stt_fallback": f"faster-whisper ({stt._model_name})",
+        "stt_fallback": f"faster-whisper ({stt._model_name})" if stt._local_whisper_installed() else "none",
         "tts_engine": tts.preferred_tts_engine(),
         "tts_model": tts.get_sarvam_tts_model() if tts.sarvam_tts_available() else (tts.get_cartesia_tts_model() if tts.cartesia_tts_available() else None),
         "tts_speaker": tts.get_sarvam_tts_speaker() if tts.sarvam_tts_available() else None,
@@ -372,3 +372,8 @@ async def voice_ws(websocket: WebSocket):
         pass
     finally:
         await cancel_active()
+        try:
+            with SessionLocal() as db:
+                revoke_raw_token(db, mcp_token)
+        except Exception:
+            pass

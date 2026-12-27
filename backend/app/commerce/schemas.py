@@ -42,6 +42,7 @@ class SearchRestaurantsInput(BaseModel):
     max_spice: int | None = Field(default=None, ge=0, le=5)
     min_spice: int | None = Field(default=None, ge=0, le=5)
     exclude_allergens: list[str] | None = None
+    open_only: bool = False
     limit: int = Field(default=5, ge=1, le=25)
 
 

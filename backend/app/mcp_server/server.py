@@ -112,6 +112,7 @@ def create_mcp_server() -> MCPServer:
         max_spice: int | None = None,
         min_spice: int | None = None,
         exclude_allergens: list[str] | None = None,
+        open_only: bool = False,
         limit: int = 5,
     ) -> SearchRestaurantsOutput:
         params = SearchRestaurantsInput(
@@ -124,6 +125,7 @@ def create_mcp_server() -> MCPServer:
             max_spice=max_spice,
             min_spice=min_spice,
             exclude_allergens=exclude_allergens,
+            open_only=open_only,
             limit=limit,
         )
         return _run_for_user(lambda db, user: service.search_restaurants(db, user, params))
