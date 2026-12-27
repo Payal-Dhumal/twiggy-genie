@@ -304,6 +304,7 @@ Latest recorded live run from [evals/results.md](evals/results.md):
 
 ## Documentation
 
+- [ARCHITECTURE.md](ARCHITECTURE.md) — plain-English walkthrough of the system, voice pipeline, guardrails, and deployment tradeoffs.
 - [docs/DATA_NOTES.md](docs/DATA_NOTES.md) — dataset inspection & all 8 prompt-injected restaurants.
 - [docs/DECISIONS.md](docs/DECISIONS.md) — confirmed assumptions & design choices.
 - [evals/results.md](evals/results.md) — full eval report and comparison against previous run.
