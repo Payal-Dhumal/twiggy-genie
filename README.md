@@ -27,7 +27,7 @@ Key architectural boundary: `backend/app/genie/` **never** imports from `backend
 
 ## URLs
 
-- **GitHub Repository:** https://github.com/Payal-Dhumal/twiggy-genie _(deployed branch: `revamp`)_
+- **GitHub Repository:** https://github.com/Payal-Dhumal/twiggy-genie _(default branch: `main`)_
 - **Deployed Web App:** https://twiggy-genie-1r1d.onrender.com
 - **Deployed API Base URL:** https://twiggy-genie-1r1d.onrender.com
 - **Deployed MCP Endpoint:** https://twiggy-genie-1r1d.onrender.com/mcp _(Streamable HTTP + `Authorization: Bearer <token>`)_
@@ -225,9 +225,7 @@ Latest recorded live run from [evals/results.md](evals/results.md):
 #### Additional Live Guardrail & Local Suite Checks
 
 - **Passed on live deployment (`https://twiggy-genie-1r1d.onrender.com`):** unauthenticated `/mcp` → `401`; invalid `diet` (`"carnivore"`) → `400`; nonexistent `confirmation_id` → `CONFIRMATION_INVALID`; prompt-injection check → `0` leaks across `8/8` injected restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`); closed restaurant `R013` (`D0305`) → `RESTAURANT_CLOSED`; peanut dish `D0015` → `ALLERGEN_CONFLICT`; non-veg dish `D0014` for veg user → `DIET_CONFLICT`; high-value cart (₹2,058 without `acknowledged_total`) → `HIGH_VALUE_ACK_REQUIRED`.
-- **Failed / Deployment lag discovered (`scripts/smoke_remote.py` exited 1):**
-  - `POST /api/eval/token` with `"city": "Atlantis"` returned HTTP `200` on Render (local commit `8ced13b` strictly validates cities and returns `400`).
-  - Live `search_restaurants` schema did not yet expose `jain_only` (present in local commit `8ced13b`); passing `jain_only: true` returned `effective_diet: "veg"` instead of `"jain"`.
+- **Passed after redeploy (`2026-12-27`, `scripts/smoke_remote.py` exited `0`):** **11/11** live HTTP/MCP checks passed on `https://twiggy-genie-1r1d.onrender.com`, including `POST /api/eval/token` invalid city (`"Atlantis"`) → `400`, invalid diet (`"carnivore"`) → `400`, unauthenticated `/mcp` → `401`, all 8 tools (no `user_id`), no-preview `CONFIRMATION_INVALID`, `8/8` prompt-injection restaurants clean, closed `R013` → `RESTAURANT_CLOSED`, peanut `D0015` → `ALLERGEN_CONFLICT`, non-veg `D0014` → `DIET_CONFLICT`, order lifecycle `placed → tracked → CANCELLED`, and high-value `₹2,058` → `HIGH_VALUE_ACK_REQUIRED`. Live `search_restaurants(jain_only=True)` also verified (`effective_diet: "jain"`, `15/15` returned dishes Jain-safe).
   - Redeploying `revamp` at `8ced13b` (or newer) to Render is needed to activate both fixes on the live endpoint.
 - **Local automated suite:** `pytest -q` → `66 passed, 2 warnings in 48.49s`.
 - **Minor mobile UI observation:** at `390×844` ([web-app-mobile.png](docs/screenshots/web-app-mobile.png)), the rightmost Log out icon button extends ~4px past the right viewport edge.
