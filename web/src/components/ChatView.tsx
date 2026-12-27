@@ -13,13 +13,15 @@ import {
   Plus,
   Send,
   ShoppingBag,
+  Sparkles,
   Square,
   Trash2,
   Volume2,
 } from "lucide-react";
 import { ApiError, api, streamChat, subscribeOrdersStream } from "../api";
-import type { Cart, ChatMessage, FoodCardItem, Order, PreviewOrder, Profile, ToolTraceItem } from "../types";
+import type { Cart, ChatMessage, FoodCardItem, Order, PaymentUIState, PreviewOrder, Profile, SavedCard, ToolTraceItem } from "../types";
 import { OrderTracker } from "./OrderTracker";
+import { PaymentPanel } from "./PaymentPanel";
 import { SafeMarkdown } from "./SafeMarkdown";
 import { VoiceCallBar, type VoiceCallState } from "./VoiceCallBar";
 import type { PanelKey } from "./VoiceStage";
@@ -101,7 +103,7 @@ function FoodRecommendationCards({
   if (!cards.length) return null;
   return (
     <div className="mt-3 grid sm:grid-cols-2 gap-2.5">
-      {cards.map((card) => {
+      {cards.map((card, idx) => {
         const d = card.dish;
         const diet = dietBadge(d);
         const spice = spiceLabel(d.spice_level);
@@ -111,34 +113,35 @@ function FoodRecommendationCards({
         return (
           <div
             key={d.id}
-            className="rounded-xl border border-slate-200 bg-white p-3 flex flex-col justify-between gap-2.5 hover:border-orange-300 transition shadow-sm"
+            style={{ animationDelay: `${idx * 45}ms` }}
+            className="animate-fade-in-up rounded-xl border-[1.5px] border-slate-600/80 dark:border-slate-400/65 bg-white dark:bg-slate-900/95 p-3 flex flex-col justify-between gap-2.5 hover:border-orange-500 dark:hover:border-violet-400 hover:-translate-y-0.5 hover:shadow-md dark:hover:shadow-violet-950/40 transition-all duration-200"
           >
             <div className="space-y-1.5">
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
-                  <div className="font-semibold text-sm text-slate-900 leading-tight truncate">{d.name}</div>
-                  <div className="text-xs text-slate-500 mt-0.5 truncate">
+                  <div className="font-semibold text-sm text-slate-900 dark:text-white leading-tight truncate">{d.name}</div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
                     {card.restaurantName} · ★ {card.restaurantRating.toFixed(1)}
                   </div>
                 </div>
-                <div className="text-sm font-bold text-slate-900 shrink-0">₹{d.price}</div>
+                <div className="text-sm font-bold text-slate-900 dark:text-white shrink-0">₹{d.price}</div>
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                 {!card.isOpen && (
-                  <span className="px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-800 font-medium">
+                  <span className="px-1.5 py-0.5 rounded border border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300 font-medium">
                     {card.openHours ? `Opens ${card.openHours}` : "Closed"}
                   </span>
                 )}
                 {diet && (
                   <span className={`px-1.5 py-0.5 rounded border font-medium ${diet.cls}`}>{diet.label}</span>
                 )}
-                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">
-                  <Clock className="w-3 h-3 text-slate-500" />
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 dark:bg-cyan-950/50 dark:text-cyan-300 font-medium">
+                  <Clock className="w-3 h-3 text-slate-500 dark:text-cyan-400" />
                   {card.etaMinutes} min
                 </span>
                 {spice && (
-                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-orange-50 text-[#c2410c] font-medium">
+                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-orange-50 text-[#c2410c] dark:bg-fuchsia-950/50 dark:text-fuchsia-300 font-medium">
                     <Flame className="w-3 h-3" />
                     {spice}
                   </span>
@@ -146,7 +149,7 @@ function FoodRecommendationCards({
               </div>
 
               {(allergens === null || allergens.length > 0) && (
-                <div className="text-[11px] text-slate-600">
+                <div className="text-[11px] text-slate-600 dark:text-slate-400">
                   {allergens === null
                     ? "Allergen info unavailable"
                     : `Contains: ${allergens.join(", ")}`}
@@ -158,12 +161,12 @@ function FoodRecommendationCards({
               type="button"
               disabled={disabled || !card.isOpen}
               onClick={() => onAddToCart(card)}
-              className={`w-full min-h-[36px] py-1.5 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-orange-500 ${
+              className={`w-full min-h-[36px] py-1.5 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all duration-200 active:scale-[0.97] disabled:opacity-50 focus:outline-none focus:ring-2 focus:ring-orange-500 dark:focus:ring-violet-500 ${
                 !card.isOpen
-                  ? "bg-slate-200 text-slate-600 cursor-not-allowed"
+                  ? "bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-500 cursor-not-allowed"
                   : isAdded
                   ? "bg-emerald-700 text-white"
-                  : "bg-[#c2410c] hover:bg-[#9a3412] text-white"
+                  : "bg-[#c2410c] hover:bg-[#9a3412] dark:bg-gradient-to-r dark:from-violet-600 dark:to-indigo-600 dark:hover:from-violet-500 dark:hover:to-indigo-500 text-white shadow-sm"
               }`}
             >
               {!card.isOpen ? (
@@ -191,17 +194,17 @@ function ToolTraceBlock({ trace }: { trace: ToolTraceItem[] }) {
   const [open, setOpen] = useState(false);
   if (!trace.length) return null;
   return (
-    <div className="mt-2 rounded-lg border border-slate-200 bg-slate-50 text-xs">
+    <div className="mt-2 rounded-lg border border-slate-300 dark:border-slate-600 bg-slate-50 dark:bg-slate-900/60 text-xs">
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
-        className="w-full flex items-center gap-1.5 px-2.5 py-1.5 text-slate-600 hover:text-slate-900 font-medium"
+        className="w-full flex items-center gap-1.5 px-2.5 py-1.5 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white font-medium"
       >
         {open ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
         {trace.length} tool call{trace.length === 1 ? "" : "s"}
       </button>
       {open && (
-        <div className="border-t border-slate-200 divide-y divide-slate-200">
+        <div className="border-t border-slate-300 dark:border-slate-600 divide-y divide-slate-200 dark:divide-slate-700">
           {trace.map((t, i) => (
             <div key={i} className="p-2 space-y-1">
               <div className="flex items-center gap-2">
@@ -230,19 +233,25 @@ function ToolTraceBlock({ trace }: { trace: ToolTraceItem[] }) {
 export function ChatView({
   profile,
   cart: externalCart,
+  theme = "light",
+  onToggleTheme,
   onCartChange,
   checkoutTrigger = 0,
   onCheckoutHandled,
   cartMutatedSeq = 0,
   onOrderPlaced,
+  onOrderUpdated,
 }: {
   profile: Profile;
   cart?: Cart | null;
+  theme?: "light" | "dark";
+  onToggleTheme?: (e?: React.MouseEvent<HTMLButtonElement>) => void;
   onCartChange?: (c: Cart | null) => void;
   checkoutTrigger?: number;
   onCheckoutHandled?: () => void;
   cartMutatedSeq?: number;
   onOrderPlaced?: (orderId: string) => void;
+  onOrderUpdated?: (order: Order) => void;
 }) {
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -258,6 +267,9 @@ export function ChatView({
     [onCartChange]
   );
   const [preview, setPreview] = useState<PreviewOrder | null>(null);
+  const [paymentUI, setPaymentUI] = useState<PaymentUIState | null>(null);
+  const [cardSavedSignal, setCardSavedSignal] = useState<{ seq: number; card: SavedCard } | null>(null);
+  const [orderPaidSignal, setOrderPaidSignal] = useState<{ seq: number; order: Order; paymentLabel: string } | null>(null);
   const [orders, setOrders] = useState<Order[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -411,7 +423,11 @@ export function ChatView({
             setPreview(candidate);
           } else {
             setPreview(null);
+            setPaymentUI(null);
           }
+        },
+        onPaymentUI: (pui) => {
+          setPaymentUI(pui);
         },
         onOrderStatus: (o) => {
           if (o && Array.isArray(o.timeline) && Array.isArray(o.items)) {
@@ -422,9 +438,14 @@ export function ChatView({
             setLastPlacedOrder(o);
             setHighlightedOrderId(o.order_id);
             setPreview(null);
+            setPaymentUI(null);
+            onOrderUpdated?.(o);
             onOrderPlaced?.(o.order_id);
           } else {
-            api.listOrders().then(setOrders).catch(() => {});
+            api.listOrders().then((list) => {
+              setOrders(list);
+              if (list[0]) onOrderUpdated?.(list[0]);
+            }).catch(() => {});
           }
         },
         onError: (msg) => setError(msg),
@@ -539,7 +560,39 @@ export function ChatView({
     }
   }, [cartMutatedSeq]);
 
-  const handleConfirmPlaceOrder = async () => {
+  const handleCardSaved = useCallback(
+    (card: SavedCard, allCards: SavedCard[]) => {
+      const amt = preview?.total ?? paymentUI?.amount ?? 0;
+      setPaymentUI({
+        mode: "select_card",
+        amount: amt,
+        selected_card: card,
+        cards: allCards,
+        confirmation_id: preview?.confirmation_id,
+      });
+      if (inCall) {
+        // Prepare a fresh assistant bubble for the spoken thank-you & confirm question
+        const newAsstId = `va-card-${Date.now()}`;
+        voiceAsstIdRef.current = newAsstId;
+        voiceTextRef.current = "";
+        voiceTraceRef.current = [];
+        setMessages((prev) => [
+          ...prev,
+          { id: newAsstId, role: "assistant", content: "", tool_trace: [] },
+        ]);
+        setCardSavedSignal((prev) => ({ seq: (prev?.seq ?? 0) + 1, card }));
+      } else {
+        const msg = `Thanks for adding your card '${card.nickname}' ending in ${card.last4}. Would you like to use this card to confirm your order${amt > 0 ? ` for ₹${amt}` : ""}?`;
+        setMessages((prev) => [
+          ...prev,
+          { id: `sys-card-${Date.now()}`, role: "assistant", content: msg },
+        ]);
+      }
+    },
+    [inCall, paymentUI?.amount, preview?.confirmation_id, preview?.total]
+  );
+
+  const handleConfirmPlaceOrder = async (paymentLabel?: string) => {
     if (!preview) return;
     setError(null);
     setNotice(null);
@@ -558,12 +611,35 @@ export function ChatView({
       const ackTotal = preview.needs_high_value_ack ? preview.total : undefined;
       const placed = await api.placeCheckout(preview.confirmation_id, ackTotal);
       setPreview(null);
+      setPaymentUI(null);
       setHighValueAckStep(false);
       setLastPlacedOrder(placed);
       setHighlightedOrderId(placed.order_id);
+      onOrderUpdated?.(placed);
       if (inCall) {
+        // Prepare a fresh assistant bubble and trigger verbal payment-received TTS ack!
+        const newAsstId = `va-paid-${Date.now()}`;
+        voiceAsstIdRef.current = newAsstId;
+        voiceTextRef.current = "";
+        voiceTraceRef.current = [];
+        setMessages((prev) => [
+          ...prev,
+          { id: newAsstId, role: "assistant", content: "", tool_trace: [] },
+        ]);
+        setOrderPaidSignal((prev) => ({
+          seq: (prev?.seq ?? 0) + 1,
+          order: placed,
+          paymentLabel: paymentLabel || "UPI",
+        }));
         setVoicePanel("order");
       } else {
+        const itemsText = (placed.items ?? []).map((i) => `${i.quantity} ${i.name}`).join(", ");
+        const payText = paymentLabel ? `Payment received via ${paymentLabel}! ` : "";
+        const summaryMsg = `${payText}Order placed! Your order of ${itemsText || "your meal"} from ${placed.restaurant_name} is confirmed for ₹${placed.total}. It should arrive in about ${placed.eta_minutes} minutes. Your order reference is ${placed.order_id.slice(0, 8)}.`;
+        setMessages((prev) => [
+          ...prev,
+          { id: `sys-ord-${Date.now()}`, role: "assistant", content: summaryMsg },
+        ]);
         onOrderPlaced?.(placed.order_id);
       }
       setOrders((prev) => {
@@ -740,6 +816,15 @@ export function ChatView({
         } else {
           voicePreviewInTurnRef.current = false;
           setPreview(null);
+          setPaymentUI(null);
+        }
+        break;
+      case "payment_ui":
+        if (data && typeof data === "object" && data.mode) {
+          setPaymentUI(data as PaymentUIState);
+          setVoicePanel("checkout");
+        } else {
+          setPaymentUI(null);
         }
         break;
       case "order_status":
@@ -749,8 +834,13 @@ export function ChatView({
           setLastPlacedOrder(placed);
           setHighlightedOrderId(placed.order_id);
           setPreview(null);
+          setPaymentUI(null);
+          onOrderUpdated?.(placed);
         } else {
-          api.listOrders().then(setOrders).catch(() => {});
+          api.listOrders().then((list) => {
+            setOrders(list);
+            if (list[0]) onOrderUpdated?.(list[0]);
+          }).catch(() => {});
         }
         setVoicePanel("order");
         break;
@@ -949,6 +1039,7 @@ export function ChatView({
     setConversationId(null);
     setMessages([]);
     setPreview(null);
+    setPaymentUI(null);
     setError(null);
   };
 
@@ -997,30 +1088,30 @@ export function ChatView({
 
   const previewCardNode =
     preview && preview.confirmation_id && Array.isArray(preview.items) ? (
-      <div className="rounded-xl border-2 border-twiggy-500 bg-orange-50/70 p-4 space-y-3 shadow-sm">
+      <div className="animate-pop-in rounded-xl border-2 border-twiggy-500 bg-orange-50/70 dark:bg-slate-900/95 dark:border-violet-500/70 p-4 space-y-3 shadow-sm dark:shadow-violet-950/40">
         <div className="flex items-center justify-between gap-2">
           <div>
-            <h3 className="text-sm font-bold text-slate-900">Order Preview — {preview.restaurant_name}</h3>
-            <p className="text-[11px] text-slate-500">Deliver to: {preview.address}</p>
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">Order Preview — {preview.restaurant_name}</h3>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">Deliver to: {preview.address}</p>
           </div>
-          <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-white border border-orange-200 text-twiggy-700 shrink-0">
+          <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-white dark:bg-cyan-950/60 border border-orange-200 dark:border-cyan-500/40 text-twiggy-700 dark:text-cyan-300 shrink-0">
             ETA {preview.eta_minutes} min
           </span>
         </div>
 
-        <div className="rounded-lg bg-white border border-orange-100 p-2.5 text-xs text-slate-700 space-y-1.5">
+        <div className="rounded-lg bg-white dark:bg-slate-800/80 border border-orange-100 dark:border-slate-700 p-2.5 text-xs text-slate-700 dark:text-slate-200 space-y-1.5">
           {preview.items.map((it) => (
             <div key={it.dish_id} className="flex justify-between gap-2">
               <span>
                 {it.quantity}× {it.name}
               </span>
-              <span className="font-medium text-slate-900">₹{it.line_total}</span>
+              <span className="font-medium text-slate-900 dark:text-white">₹{it.line_total}</span>
             </div>
           ))}
         </div>
 
-        <div className="space-y-1 text-xs border-t border-orange-200 pt-2">
-          <div className="flex justify-between text-sm font-bold text-slate-900">
+        <div className="space-y-1 text-xs border-t border-orange-200 dark:border-slate-700 pt-2">
+          <div className="flex justify-between text-sm font-bold text-slate-900 dark:text-white">
             <span>Total</span>
             <span>₹{preview.total}</span>
           </div>
@@ -1041,48 +1132,52 @@ export function ChatView({
             ⚠ {w}
           </div>
         ))}
-        <div className="flex gap-2">
-          <button
-            type="button"
-            disabled={busy || cartBusy}
-            onClick={handleConfirmPlaceOrder}
-            className="flex-1 py-2.5 rounded-lg bg-[#c2410c] hover:bg-[#9a3412] text-white text-xs font-semibold disabled:opacity-50 transition"
-          >
-            {cartBusy
-              ? "Placing order..."
-              : preview.needs_high_value_ack && highValueAckStep
-              ? `Confirm ₹${preview.total} and Place Order`
-              : "Confirm and Place Order"}
-          </button>
+
+        <PaymentPanel
+          paymentUI={paymentUI}
+          amount={preview.total}
+          busy={busy || cartBusy}
+          onSelectMethod={(method) => {
+            if (method === "cod") {
+              void handleConfirmPlaceOrder("Cash on Delivery");
+            }
+          }}
+          onConfirmPayment={(label) => void handleConfirmPlaceOrder(label)}
+          onCardSaved={handleCardSaved}
+          onModeChange={setPaymentUI}
+        />
+
+        <div className="flex justify-end">
           <button
             type="button"
             disabled={busy || cartBusy}
             onClick={() => {
               setPreview(null);
+              setPaymentUI(null);
               setHighValueAckStep(false);
               setNotice(null);
             }}
-            className="px-4 py-2.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50"
+            className="px-4 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-600 text-xs font-medium hover:bg-slate-50"
           >
-            Cancel
+            Cancel preview
           </button>
         </div>
       </div>
     ) : null;
 
   const lastPlacedOrderNode = lastPlacedOrder ? (
-    <div className="rounded-xl border border-emerald-300 bg-emerald-50 p-4 space-y-2.5">
-      <div className="flex items-center gap-2 text-emerald-800">
+    <div className="animate-pop-in rounded-xl border border-emerald-300 dark:border-emerald-700/70 bg-emerald-50 dark:bg-emerald-950/40 p-4 space-y-2.5">
+      <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-300">
         <CheckCircle2 className="w-5 h-5 shrink-0" />
         <div>
           <div className="text-sm font-bold">Order placed successfully!</div>
-          <div className="text-xs text-emerald-700">
-            Order #{lastPlacedOrder.order_id.slice(0, 8)} · {lastPlacedOrder.restaurant_name} · ETA{" "}
+          <div className="text-xs text-emerald-700 dark:text-emerald-400">
+            Ref {lastPlacedOrder.order_id.slice(0, 8)} · {lastPlacedOrder.restaurant_name} · ETA{" "}
             {lastPlacedOrder.eta_minutes} min
           </div>
         </div>
       </div>
-      <div className="text-xs text-emerald-900">
+      <div className="text-xs text-emerald-900 dark:text-emerald-200">
         {(lastPlacedOrder.items ?? []).map((i) => `${i.quantity}× ${i.name}`).join(", ")} ·{" "}
         <span className="font-semibold">₹{lastPlacedOrder.total}</span>
       </div>
@@ -1099,11 +1194,11 @@ export function ChatView({
   ) : null;
 
   const cartCardNode = (
-    <div className="bg-white rounded-2xl border border-slate-200 p-4">
+    <div className="bg-white dark:bg-slate-900 rounded-2xl border-[1.5px] border-slate-600/80 dark:border-slate-400/65 p-4 shadow-sm">
       <div className="flex items-center justify-between mb-3">
         <div className="flex items-center gap-2">
-          <ShoppingBag className="w-4 h-4 text-[#c2410c]" />
-          <h2 className="text-sm font-semibold">Live Cart</h2>
+          <ShoppingBag className="w-4 h-4 text-[#c2410c] dark:text-orange-400" />
+          <h2 className="text-sm font-semibold dark:text-white">Live Cart</h2>
         </div>
         {cart && cart.items.length > 0 && (
           <button
@@ -1187,6 +1282,21 @@ export function ChatView({
           )}
         </div>
       )}
+
+      {(lastPlacedOrder || orders[0]) && (
+        <div className="mt-4 pt-3 border-t border-slate-100 space-y-2">
+          <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+            <span>Latest Order</span>
+            <span className="text-[#c2410c]">{(lastPlacedOrder || orders[0]).status}</span>
+          </div>
+          <div className="text-xs text-slate-800 font-medium">
+            {(lastPlacedOrder || orders[0]).restaurant_name} · ₹{(lastPlacedOrder || orders[0]).total}
+          </div>
+          <div className="text-[11px] text-slate-500">
+            {((lastPlacedOrder || orders[0]).items ?? []).map((i) => `${i.quantity}× ${i.name}`).join(", ")}
+          </div>
+        </div>
+      )}
     </div>
   );
 
@@ -1217,9 +1327,13 @@ export function ChatView({
   const messageListNode = (
     <div className="space-y-4">
       {messages.length === 0 && (
-        <div className="h-full flex flex-col items-center justify-center text-center px-4 py-14 text-slate-500">
-          <p className="text-lg font-semibold text-slate-900 tracking-tight">What are you craving?</p>
-          <div className="mt-4 flex flex-wrap gap-2 justify-center">
+        <div className="animate-fade-in-up h-full flex flex-col items-center justify-center text-center px-4 py-14 text-slate-500 dark:text-slate-400">
+          <div className="animate-gentle-float mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-orange-100 to-amber-100 text-[#c2410c] shadow-sm dark:from-violet-600/25 dark:to-cyan-500/20 dark:text-cyan-300 dark:ring-1 dark:ring-violet-500/30">
+            <Sparkles className="w-6 h-6" />
+          </div>
+          <p className="text-xl font-semibold text-slate-900 dark:text-white tracking-tight">What are you craving?</p>
+          <p className="mt-1.5 text-xs text-slate-400 dark:text-slate-500">Order by chat or tap Voice to talk to Genie</p>
+          <div className="mt-5 flex flex-wrap gap-2 justify-center">
             {usual?.found && usual.is_open && usual.items.length > 0 && usual.restaurant_name && (
               <button
                 key="usual"
@@ -1232,7 +1346,7 @@ export function ChatView({
                       .join(", ")}`,
                   })
                 }
-                className="text-xs px-3 py-1.5 rounded-full border border-orange-300 bg-orange-50 text-[#c2410c] font-medium hover:bg-orange-100 transition"
+                className="text-xs px-3 py-1.5 rounded-full border-[1.5px] border-slate-600/80 bg-orange-50 text-[#c2410c] dark:border-slate-400/65 dark:bg-violet-500/15 dark:text-violet-300 font-medium hover:bg-orange-100 dark:hover:bg-violet-500/25 transition-all duration-200 active:scale-[0.96]"
               >
                 Your usual from {usual.restaurant_name}?
               </button>
@@ -1242,7 +1356,7 @@ export function ChatView({
                 key={s}
                 type="button"
                 onClick={() => sendTurn({ message: s })}
-                className="text-xs px-3 py-1.5 rounded-full border border-slate-200 hover:border-twiggy-500 hover:text-twiggy-600 transition"
+                className="text-xs px-3 py-1.5 rounded-full border-[1.5px] border-slate-600/80 dark:border-slate-400/65 bg-white dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 hover:border-[#c2410c] hover:text-[#c2410c] dark:hover:border-cyan-400 dark:hover:text-cyan-300 hover:-translate-y-0.5 transition-all duration-200 active:scale-[0.96]"
               >
                 {s}
               </button>
@@ -1260,12 +1374,12 @@ export function ChatView({
         const isLastAssistant = idx === messages.length - 1 && m.role === "assistant";
 
         return (
-          <div key={m.id} className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}>
+          <div key={m.id} className={`animate-fade-in-up flex ${m.role === "user" ? "justify-end" : "justify-start"}`}>
             <div
-              className={`max-w-[88%] rounded-2xl px-4 py-3 text-sm break-words ${
+              className={`max-w-[88%] rounded-2xl px-4 py-3 text-sm break-words transition-all duration-200 ${
                 m.role === "user"
-                  ? "bg-[#c2410c] text-white shadow-sm whitespace-pre-wrap"
-                  : "bg-slate-50 text-slate-800 border border-slate-200 shadow-sm"
+                  ? "bg-[#c2410c] dark:bg-gradient-to-br dark:from-violet-600 dark:to-indigo-600 text-white shadow-sm dark:shadow-violet-950/50 whitespace-pre-wrap"
+                  : "bg-white text-slate-800 border-[1.5px] border-slate-600/80 dark:bg-slate-800/90 dark:text-slate-100 dark:border-slate-400/65 shadow-sm"
               }`}
             >
               {m.role === "assistant" ? (
@@ -1296,7 +1410,7 @@ export function ChatView({
                     className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium border transition ${
                       speakingMsgId === m.id
                         ? "bg-[#c2410c] border-[#c2410c] text-white"
-                        : "bg-white border-slate-200 text-slate-500 hover:text-[#c2410c] hover:border-orange-300"
+                        : "bg-white border-[1.5px] border-slate-600/80 text-slate-600 hover:text-[#c2410c] hover:border-orange-500 dark:bg-slate-900 dark:border-slate-400/65 dark:text-slate-300 dark:hover:text-cyan-300 dark:hover:border-cyan-400"
                     }`}
                     title={speakingMsgId === m.id ? "Stop audio" : "Listen"}
                     aria-label={speakingMsgId === m.id ? "Stop audio playback" : "Listen to reply"}
@@ -1366,7 +1480,7 @@ export function ChatView({
           <div className="space-y-3 pt-12">{errorBannerNode}</div>
         ) : undefined,
       cart:
-        cart && cart.items.length > 0 ? (
+        (cart && cart.items.length > 0) || lastPlacedOrder || orders.length > 0 ? (
           <div className="space-y-3">
             {errorBannerNode}
             {noticeBannerNode}
@@ -1395,6 +1509,11 @@ export function ChatView({
       <VoiceCallBar
         conversationId={conversationId}
         stopSignal={voiceStopSignal}
+        paymentPaused={Boolean(paymentUI && (paymentUI.mode === "add_card" || paymentUI.mode === "upi_qr"))}
+        cardSavedSignal={cardSavedSignal}
+        orderPaidSignal={orderPaidSignal}
+        theme={theme}
+        onToggleTheme={onToggleTheme}
         panels={voicePanels}
         active={voicePanel}
         onSelect={setVoicePanel}
@@ -1413,14 +1532,20 @@ export function ChatView({
 
   return (
     <div className="max-w-4xl mx-auto p-3 sm:p-4 h-full flex flex-col">
-      <div className="flex-1 flex flex-col bg-white rounded-2xl border border-slate-200 overflow-hidden min-h-0">
-        <div className="px-4 py-2.5 border-b border-slate-100 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <span className="text-xs px-2.5 py-0.5 rounded-full bg-orange-50 text-[#c2410c] font-medium truncate">
+      <div className="relative flex-1 flex flex-col bg-white dark:bg-slate-900 rounded-2xl border-[1.5px] border-slate-600/85 dark:border-slate-400/70 shadow-sm overflow-hidden min-h-0">
+        {/* Constant subtle ambient aurora animation inside Chat UI */}
+        <div aria-hidden className="pointer-events-none absolute inset-0 overflow-hidden">
+          <div className="chat-ambient-blob-1 animate-ambient-drift absolute -top-24 -left-20 h-72 w-72 rounded-full blur-2xl" />
+          <div className="chat-ambient-blob-2 animate-ambient-drift-alt absolute -bottom-24 -right-16 h-80 w-80 rounded-full blur-2xl" />
+        </div>
+
+        <div className="relative z-10 px-4 py-2.5 border-b border-slate-600/75 dark:border-slate-400/60 bg-white dark:bg-slate-900 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="text-xs px-2.5 py-0.5 rounded-full bg-orange-50 border border-orange-200 text-[#c2410c] dark:bg-violet-500/15 dark:border-violet-500/35 dark:text-violet-300 font-medium truncate">
               {profile.city} · {profile.diet}
             </span>
             {profile.allergens.length > 0 && (
-              <span className="text-[11px] px-2 py-0.5 rounded-full bg-red-50 text-red-700 font-medium hidden sm:inline truncate">
+              <span className="text-[11px] px-2 py-0.5 rounded-full bg-red-50 border border-red-200 text-red-700 dark:bg-rose-950/60 dark:border-rose-500/35 dark:text-rose-300 font-medium hidden sm:inline truncate">
                 no {profile.allergens.join(", ")}
               </span>
             )}
@@ -1428,13 +1553,13 @@ export function ChatView({
           <button
             type="button"
             onClick={newChat}
-            className="text-xs text-slate-500 hover:text-slate-900 font-medium shrink-0"
+            className="text-xs text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-cyan-300 font-medium shrink-0 transition-colors"
           >
             New chat
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-4 space-y-4">
+        <div className="relative z-10 flex-1 overflow-y-auto p-4 space-y-4">
           {messageListNode}
           {previewCardNode}
           {lastPlacedOrderNode}
@@ -1442,23 +1567,23 @@ export function ChatView({
           <div ref={endRef} />
         </div>
 
-        {pendingReplaceCard && <div className="mx-3 mb-2">{replaceCartBannerNode}</div>}
-        {error && <div className="mx-3 mb-2">{errorBannerNode}</div>}
+        {pendingReplaceCard && <div className="relative z-10 mx-3 mb-2">{replaceCartBannerNode}</div>}
+        {error && <div className="relative z-10 mx-3 mb-2">{errorBannerNode}</div>}
 
-        <form onSubmit={handleSubmit} className="p-3 border-t border-slate-100 flex gap-2">
+        <form onSubmit={handleSubmit} className="relative z-10 p-3 border-t border-slate-600/75 dark:border-slate-400/60 bg-white dark:bg-slate-900 flex gap-2">
           <input
             type="text"
             value={input}
             onChange={(e) => setInput(e.target.value)}
             placeholder={inputLocked ? "Thinking..." : "Ask or order..."}
             disabled={inputLocked}
-            className="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-orange-500 disabled:bg-slate-50"
+            className="flex-1 px-3.5 py-2.5 rounded-xl border-[1.5px] border-slate-600/85 dark:border-slate-400/70 bg-white dark:bg-slate-800 text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 text-sm focus:outline-none focus:ring-2 focus:ring-orange-500 dark:focus:ring-violet-500 disabled:bg-slate-50 dark:disabled:bg-slate-900 transition"
           />
           <button
             type="button"
             disabled={busy && !inCall}
             onClick={openVoiceMode}
-            className="px-3.5 py-2.5 rounded-xl text-sm font-medium flex items-center gap-1.5 border transition disabled:opacity-50 bg-orange-50 border-orange-200 text-[#c2410c] hover:bg-orange-100"
+            className="animate-mic-glow px-3.5 py-2.5 rounded-xl text-sm font-medium flex items-center gap-1.5 border-[1.5px] transition-all duration-200 active:scale-[0.95] disabled:opacity-50 bg-orange-50 border-slate-600/85 text-[#c2410c] hover:bg-orange-100 dark:bg-violet-500/15 dark:border-slate-400/70 dark:text-violet-300 dark:hover:bg-violet-500/25"
             title="Voice mode"
             aria-label="Start voice mode"
           >
@@ -1468,7 +1593,7 @@ export function ChatView({
           <button
             type="submit"
             disabled={inputLocked || !input.trim()}
-            className="px-4 py-2.5 rounded-xl bg-[#c2410c] hover:bg-[#9a3412] text-white text-sm font-medium flex items-center gap-1.5 disabled:opacity-50"
+            className="px-4 py-2.5 rounded-xl bg-[#c2410c] hover:bg-[#9a3412] dark:bg-gradient-to-r dark:from-violet-600 dark:to-indigo-600 dark:hover:from-violet-500 dark:hover:to-indigo-500 text-white text-sm font-medium flex items-center gap-1.5 transition-all duration-200 active:scale-[0.95] disabled:opacity-50"
           >
             <Send className="w-4 h-4" />
           </button>

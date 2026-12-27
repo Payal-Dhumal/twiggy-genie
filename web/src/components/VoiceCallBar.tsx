@@ -1,4 +1,5 @@
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import type { Order, SavedCard } from "../types";
 import { speakBrowserChunked } from "../utils/speech";
 import { TEN_VAD_SAMPLE_RATE, TenVadProcessor } from "../utils/tenVad";
 import VoiceStage, { type PanelKey } from "./VoiceStage";
@@ -8,6 +9,11 @@ export type VoiceCallState = "connecting" | "listening" | "thinking" | "speaking
 interface VoiceCallBarProps {
   conversationId: string | null;
   stopSignal?: number;
+  paymentPaused?: boolean;
+  cardSavedSignal?: { seq: number; card: SavedCard } | null;
+  orderPaidSignal?: { seq: number; order: Order; paymentLabel: string } | null;
+  theme?: "light" | "dark";
+  onToggleTheme?: (e?: React.MouseEvent<HTMLButtonElement>) => void;
   panels: Partial<Record<PanelKey, ReactNode>>;
   active: PanelKey;
   onSelect: (key: PanelKey) => void;
@@ -70,6 +76,11 @@ function downsampleToInt16(buffer: Float32Array, inputRate: number, targetRate: 
 export function VoiceCallBar({
   conversationId,
   stopSignal = 0,
+  paymentPaused = false,
+  cardSavedSignal = null,
+  orderPaidSignal = null,
+  theme = "light",
+  onToggleTheme,
   panels,
   active,
   onSelect,
@@ -85,8 +96,16 @@ export function VoiceCallBar({
 }: VoiceCallBarProps) {
   const [state, setState] = useState<VoiceCallState>("connecting");
   const [muted, setMuted] = useState(false);
+  const [autoPausedPayment, setAutoPausedPayment] = useState(false);
+  const [bargeInActive, setBargeInActive] = useState(false);
+  const [isFillerPlaying, setIsFillerPlaying] = useState(false);
   const [micActive, setMicActive] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
+  const [ttsError, setTtsError] = useState<string | null>(null);
+  const wasMutedBeforePaymentRef = useRef(false);
+  const lastCardSavedSeqRef = useRef(0);
+  const lastOrderPaidSeqRef = useRef(0);
+  const bargeInActiveRef = useRef(false);
 
   // Store callbacks in refs so the WebSocket + AudioContext effect never tears down on parent re-renders
   const cbRef = useRef({
@@ -167,6 +186,12 @@ export function VoiceCallBar({
   const vadVoiceStreakRef = useRef(0);
   const closedRef = useRef(false);
   const pendingEventsRef = useRef<Array<{ event: string; data: any }>>([]);
+  const incomingAudioKindRef = useRef<"filler" | "main">("main");
+  const playingKindRef = useRef<null | "filler" | "main">(null);
+  const queuedMainAudioRef = useRef<{ raw: ArrayBuffer; blob: Blob; endCall: boolean } | null>(null);
+  const currentTurnEndCallRef = useRef(false);
+  const pendingAutoEndRef = useRef(false);
+  const playWavRef = useRef<((raw: ArrayBuffer, blob: Blob, kind: "filler" | "main") => Promise<void>) | null>(null);
 
   const clearFallbackTimer = useCallback(() => {
     if (fallbackFlushTimerRef.current) {
@@ -213,6 +238,9 @@ export function VoiceCallBar({
   const stopPlayback = useCallback(() => {
     clearFallbackTimer();
     speechCancelledRef.current = true;
+    playingKindRef.current = null;
+    queuedMainAudioRef.current = null;
+    setIsFillerPlaying(false);
     if (cancelBrowserSpeechRef.current) {
       cancelBrowserSpeechRef.current();
       cancelBrowserSpeechRef.current = null;
@@ -253,6 +281,32 @@ export function VoiceCallBar({
     transitionState("listening");
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: "tts_playback_done" }));
+    }
+  }, [clearSttTimeout, flushPendingEvents, setTurnLock, stopPlayback, transitionState]);
+
+  // Explicit click-gated barge-in: stops narration, cancels active turn server-side,
+  // opens mic for ONE barge-in utterance (auto-disabled when the user finishes speaking).
+  const handleBargeIn = useCallback(() => {
+    flushPendingEvents();
+    stopPlayback();
+    clearSttTimeout();
+    pendingAutoEndRef.current = false;
+    currentTurnEndCallRef.current = false;
+    echoGuardUntilRef.current = 0;
+    setAutoPausedPayment(false);
+    mutedRef.current = false;
+    setMuted(false);
+    if (streamRef.current) {
+      for (const track of streamRef.current.getAudioTracks()) {
+        track.enabled = true;
+      }
+    }
+    bargeInActiveRef.current = true;
+    setBargeInActive(true);
+    setTurnLock(false);
+    transitionState("listening");
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: "interrupt" }));
     }
   }, [clearSttTimeout, flushPendingEvents, setTurnLock, stopPlayback, transitionState]);
 
@@ -321,6 +375,7 @@ export function VoiceCallBar({
   }, [clearFallbackTimer, clearSttTimeout, setTurnLock, stopPlayback]);
 
   const toggleMute = useCallback(() => {
+    setAutoPausedPayment(false);
     setMuted((prev) => {
       const next = !prev;
       mutedRef.current = next;
@@ -334,6 +389,67 @@ export function VoiceCallBar({
       return next;
     });
   }, []);
+
+  // Auto-pause mic while the user is filling card details or scanning/paying via UPI QR.
+  useEffect(() => {
+    if (paymentPaused) {
+      if (!autoPausedPayment) {
+        wasMutedBeforePaymentRef.current = mutedRef.current;
+        setAutoPausedPayment(true);
+        mutedRef.current = true;
+        setMuted(true);
+        inSpeechRef.current = false;
+        vadVoiceStreakRef.current = 0;
+        utterancePeakRmsRef.current = 0;
+        capturedBytesRef.current = 0;
+        setMicActive(false);
+        clearPreRoll();
+        if (streamRef.current) {
+          for (const track of streamRef.current.getAudioTracks()) {
+            track.enabled = false;
+          }
+        }
+      }
+    } else if (autoPausedPayment) {
+      setAutoPausedPayment(false);
+      const restoreMuted = wasMutedBeforePaymentRef.current;
+      mutedRef.current = restoreMuted;
+      setMuted(restoreMuted);
+      if (streamRef.current) {
+        for (const track of streamRef.current.getAudioTracks()) {
+          track.enabled = !restoreMuted;
+        }
+      }
+    }
+  }, [autoPausedPayment, clearPreRoll, paymentPaused]);
+
+  // Ask backend to thank the user for adding their card & confirm whether to use it via TTS.
+  useEffect(() => {
+    if (!cardSavedSignal || cardSavedSignal.seq <= lastCardSavedSeqRef.current) return;
+    lastCardSavedSeqRef.current = cardSavedSignal.seq;
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      setTurnLock(true);
+      transitionState("thinking");
+      wsRef.current.send(JSON.stringify({ type: "card_saved", card: cardSavedSignal.card }));
+    }
+  }, [cardSavedSignal, setTurnLock, transitionState]);
+
+  // Ask backend to verbally acknowledge payment received (UPI / Card / COD) and order placed!
+  useEffect(() => {
+    if (!orderPaidSignal || orderPaidSignal.seq <= lastOrderPaidSeqRef.current) return;
+    lastOrderPaidSeqRef.current = orderPaidSignal.seq;
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      setTurnLock(true);
+      transitionState("thinking");
+      wsRef.current.send(
+        JSON.stringify({
+          type: "order_paid",
+          order: orderPaidSignal.order,
+          payment_label: orderPaidSignal.paymentLabel,
+        })
+      );
+    }
+  }, [orderPaidSignal, setTurnLock, transitionState]);
 
   const submitUtterance = useCallback(
     (reason: "silence" | "max_duration" | "manual") => {
@@ -353,6 +469,12 @@ export function VoiceCallBar({
       if (bytes <= 0) {
         capturedBytesRef.current = 0;
         return;
+      }
+
+      // Auto-disable barge-in once the user finishes their barge-in utterance.
+      if (bargeInActiveRef.current) {
+        bargeInActiveRef.current = false;
+        setBargeInActive(false);
       }
 
       sttInFlightRef.current = true;
@@ -396,58 +518,143 @@ export function VoiceCallBar({
     ws.binaryType = "arraybuffer";
     wsRef.current = ws;
 
-    ws.onmessage = async (evt) => {
-      if (evt.data instanceof ArrayBuffer) {
-        clearFallbackTimer();
-        stopPlayback();
-        const wavCopy = evt.data.slice(0);
-        const blob = new Blob([wavCopy], { type: "audio/wav" });
-        cbRef.current.onVoiceAudioBlob?.(blob);
+    const handleAudioEnded = (kind: "filler" | "main") => {
+      if (closedRef.current) return;
+      playingKindRef.current = null;
+      if (kind === "filler") {
+        setIsFillerPlaying(false);
+        // Filler finished completely — now play queued main TTS immediately with ZERO cutoff!
+        const queued = queuedMainAudioRef.current;
+        if (queued) {
+          queuedMainAudioRef.current = null;
+          pendingAutoEndRef.current = queued.endCall;
+          void playWavRef.current?.(queued.raw, queued.blob, "main");
+        } else {
+          // Main audio still generating — keep mic locked & orb in thinking state
+          transitionState("thinking");
+        }
+        return;
+      }
+      // Main audio finished
+      if (pendingAutoEndRef.current) {
+        pendingAutoEndRef.current = false;
+        flushPendingEvents();
+        cleanup();
+        cbRef.current.onEnd();
+        return;
+      }
+      finishPlaybackAndReactivate();
+    };
 
+    const playWav = async (raw: ArrayBuffer, blob: Blob, kind: "filler" | "main") => {
+      clearFallbackTimer();
+      // Only stop current source when nothing else should finish first
+      if (currentBufferSourceRef.current) {
+        try {
+          currentBufferSourceRef.current.onended = null;
+          currentBufferSourceRef.current.stop();
+          currentBufferSourceRef.current.disconnect();
+        } catch {
+          // already stopped
+        }
+        currentBufferSourceRef.current = null;
+      }
+      if (currentAudioRef.current) {
+        currentAudioRef.current.onended = null;
+        currentAudioRef.current.onerror = null;
+        currentAudioRef.current.pause();
+        currentAudioRef.current.src = "";
+        currentAudioRef.current = null;
+      }
+      if (currentObjectUrlRef.current) {
+        URL.revokeObjectURL(currentObjectUrlRef.current);
+        currentObjectUrlRef.current = null;
+      }
+
+      playingKindRef.current = kind;
+      if (kind === "main") {
+        setIsFillerPlaying(false);
+        cbRef.current.onVoiceAudioBlob?.(blob);
+        setTtsError(null);
         setState("speaking");
         flushPendingEvents();
+      } else {
+        setIsFillerPlaying(true);
+        // Keep status in thinking while filler plays softly so user knows Genie is working
+        setState("thinking");
+      }
 
+      try {
+        let ctx = audioCtxRef.current || playbackCtxRef.current;
+        if (!ctx || ctx.state === "closed") {
+          ctx = new AudioContext();
+          playbackCtxRef.current = ctx;
+        }
+        if (ctx.state === "suspended") {
+          await ctx.resume();
+        }
+        const audioBuffer = await ctx.decodeAudioData(raw.slice(0));
+        if (closedRef.current || playingKindRef.current !== kind) return;
+        const source = ctx.createBufferSource();
+        source.buffer = audioBuffer;
+        source.connect(ctx.destination);
+        currentBufferSourceRef.current = source;
+        source.onended = () => {
+          if (currentBufferSourceRef.current !== source) return;
+          currentBufferSourceRef.current = null;
+          handleAudioEnded(kind);
+        };
+        source.start(0);
+        return;
+      } catch {
+        const url = URL.createObjectURL(blob);
+        currentObjectUrlRef.current = url;
+        const audio = new Audio(url);
+        currentAudioRef.current = audio;
+        audio.onended = () => {
+          if (currentAudioRef.current !== audio) return;
+          handleAudioEnded(kind);
+        };
+        audio.onerror = () => {
+          if (currentAudioRef.current !== audio) return;
+          handleAudioEnded(kind);
+        };
         try {
-          let ctx = audioCtxRef.current || playbackCtxRef.current;
-          if (!ctx || ctx.state === "closed") {
-            ctx = new AudioContext();
-            playbackCtxRef.current = ctx;
-          }
-          if (ctx.state === "suspended") {
-            await ctx.resume();
-          }
-          const audioBuffer = await ctx.decodeAudioData(evt.data.slice(0));
-          const source = ctx.createBufferSource();
-          source.buffer = audioBuffer;
-          source.connect(ctx.destination);
-          currentBufferSourceRef.current = source;
-          source.onended = () => {
-            if (currentBufferSourceRef.current !== source) return;
-            currentBufferSourceRef.current = null;
-            finishPlaybackAndReactivate();
-          };
-          source.start(0);
-          return;
+          await audio.play();
         } catch {
-          const url = URL.createObjectURL(blob);
-          currentObjectUrlRef.current = url;
-          const audio = new Audio(url);
-          currentAudioRef.current = audio;
-          audio.onended = () => {
-            if (currentAudioRef.current !== audio) return;
-            finishPlaybackAndReactivate();
-          };
-          audio.onerror = () => {
-            if (currentAudioRef.current !== audio) return;
-            finishPlaybackAndReactivate();
-          };
-          try {
-            await audio.play();
-          } catch {
-            finishPlaybackAndReactivate();
+          handleAudioEnded(kind);
+        }
+      }
+    };
+    playWavRef.current = playWav;
+
+    ws.onmessage = async (evt) => {
+      if (evt.data instanceof ArrayBuffer) {
+        const kind = incomingAudioKindRef.current;
+        const rawCopy = evt.data.slice(0);
+        const blob = new Blob([rawCopy.slice(0)], { type: "audio/wav" });
+
+        if (kind === "filler") {
+          // Only start filler if nothing is currently playing and main audio hasn't arrived
+          if (!playingKindRef.current && !queuedMainAudioRef.current) {
+            await playWav(rawCopy, blob, "filler");
           }
           return;
         }
+
+        // Main TTS audio arrived
+        if (playingKindRef.current === "filler") {
+          // NEVER cut off a playing filler! Queue main audio until filler finishes cleanly.
+          queuedMainAudioRef.current = {
+            raw: rawCopy,
+            blob,
+            endCall: currentTurnEndCallRef.current,
+          };
+          return;
+        }
+        pendingAutoEndRef.current = currentTurnEndCallRef.current;
+        await playWav(rawCopy, blob, "main");
+        return;
       }
 
       let msg: any;
@@ -473,6 +680,12 @@ export function VoiceCallBar({
             transitionState("listening");
           }
           break;
+        case "filler_start":
+          incomingAudioKindRef.current = "filler";
+          break;
+        case "filler_end":
+          incomingAudioKindRef.current = "main";
+          break;
         case "status":
           if (msg.state === "thinking") {
             setTurnLock(true);
@@ -480,9 +693,17 @@ export function VoiceCallBar({
           } else if (msg.state === "speaking") {
             clearSttTimeout();
             setTurnLock(true);
-            transitionState("speaking");
+            if (playingKindRef.current !== "filler") {
+              transitionState("speaking");
+            }
           } else if (msg.state === "listening") {
-            if (!currentBufferSourceRef.current && !currentAudioRef.current && !cancelBrowserSpeechRef.current) {
+            if (
+              !playingKindRef.current &&
+              !queuedMainAudioRef.current &&
+              !currentBufferSourceRef.current &&
+              !currentAudioRef.current &&
+              !cancelBrowserSpeechRef.current
+            ) {
               clearSttTimeout();
               setTurnLock(false);
               transitionState("listening");
@@ -492,6 +713,7 @@ export function VoiceCallBar({
         case "transcript":
           clearSttTimeout();
           if (msg.role === "user" && msg.text) {
+            setTtsError(null);
             cbRef.current.onUserTranscript(msg.text);
           }
           break;
@@ -502,7 +724,23 @@ export function VoiceCallBar({
             cbRef.current.onGenieEvent(msg.event, msg.data);
           }
           break;
+        case "tts_error":
+          clearSttTimeout();
+          flushPendingEvents();
+          const errText =
+            typeof msg.message === "string" && msg.message.trim()
+              ? msg.message.trim()
+              : "There is an error in the TTS model. Please switch to chat mode.";
+          setTtsError(errText);
+          transitionState("error");
+          if (msg.end_call) {
+            cleanup();
+            cbRef.current.onEnd();
+          }
+          break;
         case "tts_start":
+          incomingAudioKindRef.current = "main";
+          currentTurnEndCallRef.current = Boolean(msg.end_call);
           if (msg.engine === "browser" && msg.text && "speechSynthesis" in window) {
             clearFallbackTimer();
             if (currentAudioRef.current) {
@@ -526,7 +764,12 @@ export function VoiceCallBar({
               cancelledRef: speechCancelledRef,
               onDone: () => {
                 cancelBrowserSpeechRef.current = null;
-                finishPlaybackAndReactivate();
+                if (currentTurnEndCallRef.current) {
+                  cleanup();
+                  cbRef.current.onEnd();
+                } else {
+                  finishPlaybackAndReactivate();
+                }
               },
             });
           } else if (msg.engine === "browser") {
@@ -535,11 +778,12 @@ export function VoiceCallBar({
           }
           break;
         case "tts_end":
-          if (!currentBufferSourceRef.current && !currentAudioRef.current && !cancelBrowserSpeechRef.current) {
+          if (!playingKindRef.current && !queuedMainAudioRef.current && !currentBufferSourceRef.current && !currentAudioRef.current && !cancelBrowserSpeechRef.current) {
             clearFallbackTimer();
             fallbackFlushTimerRef.current = setTimeout(() => {
               if (
                 !closedRef.current &&
+                !playingKindRef.current &&
                 !currentBufferSourceRef.current &&
                 !currentAudioRef.current &&
                 pendingEventsRef.current.length > 0
@@ -824,6 +1068,10 @@ export function VoiceCallBar({
       level={micLevel}
       vadActive={micActive}
       muted={muted}
+      micPausedReason={autoPausedPayment ? "Mic paused during payment" : null}
+      bargeInActive={bargeInActive}
+      theme={theme}
+      onToggleTheme={onToggleTheme}
       panels={panels}
       active={active}
       onSelect={onSelect}
@@ -832,7 +1080,8 @@ export function VoiceCallBar({
       onToggleMute={toggleMute}
       onEnd={handleEnd}
       onSend={state === "listening" && micActive ? flushUtteranceNow : undefined}
-      onStop={state === "speaking" ? finishPlaybackAndReactivate : undefined}
+      onBargeIn={state === "speaking" || isFillerPlaying ? handleBargeIn : undefined}
+      ttsError={ttsError}
     />
   );
 }

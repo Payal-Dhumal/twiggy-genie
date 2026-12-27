@@ -53,6 +53,7 @@ class GenieUserMemory(Base):
     __tablename__ = "genie_user_memory"
 
     user_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
     favorite_cuisines_json: Mapped[list[str]] = mapped_column("favorite_cuisines", JSON, default=list, nullable=False)
     favorite_dishes_json: Mapped[list[str]] = mapped_column("favorite_dishes", JSON, default=list, nullable=False)
     spice_preference: Mapped[str | None] = mapped_column(String(24), nullable=True)
@@ -61,6 +62,22 @@ class GenieUserMemory(Base):
     notes_json: Mapped[list[str]] = mapped_column("notes", JSON, default=list, nullable=False)
     recent_orders_json: Mapped[list[dict]] = mapped_column("recent_orders", JSON, default=list, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
+
+
+class SavedCard(Base):
+    """Saved payment card metadata (NEVER stores raw PAN or CVV)."""
+
+    __tablename__ = "saved_cards"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_new_uuid)
+    user_id: Mapped[str] = mapped_column(String(36), index=True, nullable=False)
+    nickname: Mapped[str] = mapped_column(String(80), nullable=False)
+    cardholder_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    brand: Mapped[str] = mapped_column(String(32), default="Card", nullable=False)
+    last4: Mapped[str] = mapped_column(String(4), nullable=False)
+    exp_month: Mapped[int] = mapped_column(Integer, nullable=False)
+    exp_year: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc, nullable=False)
 
 
 class GenieMessage(Base):

@@ -3,15 +3,19 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
 from backend.app.auth.dependencies import extract_raw_token, get_current_user
 from backend.app.auth.service import issue_token
+from backend.app.clock import now_utc
 from backend.app.config import get_settings
 from backend.app.db import get_db
 from backend.app.genie.agent import run_genie_turn
 from backend.app.genie.constraints import extract_constraints, redact_payment_numbers
 from backend.app.genie.mcp_client import MCPToolClient
+from backend.app.genie.memory import get_or_create_memory, memory_to_dict, update_memory_from_dict
+from backend.app.genie.models import SavedCard
 
 router = APIRouter(prefix="/api", tags=["genie"])
 
@@ -26,6 +30,91 @@ class ChatRequest(BaseModel):
 class CheckoutPlaceRequest(BaseModel):
     confirmation_id: str = Field(min_length=1)
     acknowledged_total: int | None = None
+
+
+class SaveCardRequest(BaseModel):
+    nickname: str = Field(min_length=1, max_length=80)
+    cardholder_name: str = Field(min_length=1, max_length=120)
+    brand: str = Field(default="Card", min_length=1, max_length=32)
+    last4: str = Field(pattern=r"^\d{4}$")
+    exp_month: int = Field(ge=1, le=12)
+    exp_year: int = Field(ge=2024, le=2060)
+
+
+def _card_to_dict(c: SavedCard) -> dict:
+    return {
+        "id": c.id,
+        "nickname": c.nickname,
+        "cardholder_name": c.cardholder_name,
+        "brand": c.brand,
+        "last4": c.last4,
+        "exp_month": c.exp_month,
+        "exp_year": c.exp_year,
+    }
+
+
+@router.get("/payments/cards")
+def list_saved_cards(user=Depends(get_current_user), db: Session = Depends(get_db)):
+    cards = (
+        db.execute(select(SavedCard).where(SavedCard.user_id == user.id).order_by(desc(SavedCard.created_at)))
+        .scalars()
+        .all()
+    )
+    return [_card_to_dict(c) for c in cards]
+
+
+@router.post("/payments/cards")
+def add_saved_card(
+    payload: SaveCardRequest,
+    user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    card = SavedCard(
+        user_id=user.id,
+        nickname=payload.nickname.strip()[:80],
+        cardholder_name=payload.cardholder_name.strip()[:120],
+        brand=payload.brand.strip()[:32],
+        last4=payload.last4,
+        exp_month=payload.exp_month,
+        exp_year=payload.exp_year,
+        created_at=now_utc(),
+    )
+    db.add(card)
+    db.commit()
+    db.refresh(card)
+    return _card_to_dict(card)
+
+
+@router.delete("/payments/cards/{card_id}")
+def delete_saved_card(
+    card_id: str,
+    user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    card = db.execute(
+        select(SavedCard).where(SavedCard.id == card_id, SavedCard.user_id == user.id)
+    ).scalar_one_or_none()
+    if card is None:
+        raise HTTPException(status_code=404, detail="Card not found.")
+    db.delete(card)
+    db.commit()
+    return {"ok": True}
+
+
+@router.get("/memory")
+def get_user_memory(user=Depends(get_current_user), db: Session = Depends(get_db)):
+    mem = get_or_create_memory(db, user.id)
+    return memory_to_dict(mem)
+
+
+@router.put("/memory")
+def save_user_memory(
+    payload: dict,
+    user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    mem = update_memory_from_dict(db, user.id, payload or {})
+    return memory_to_dict(mem)
 
 
 def _make_mcp_client(request: Request, user, db: Session) -> MCPToolClient:
@@ -76,6 +165,30 @@ async def checkout_place(
         raise HTTPException(status_code=400, detail=err)
 
     order_data = res["data"]
+    # Clear matching pending preview state on Genie conversations so voice/chat stay synced
+    from backend.app.genie.models import GenieConversation
+
+    stale_convs = (
+        db.execute(
+            select(GenieConversation).where(
+                GenieConversation.user_id == user.id,
+                GenieConversation.pending_confirmation_id == payload.confirmation_id,
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for sc in stale_convs:
+        sc.pending_confirmation_id = None
+        sc.pending_total = None
+        sc.pending_needs_high_value_ack = False
+        sc.pending_high_value_confirmed_once = False
+        sc.payment_stage = None
+        sc.payment_method = None
+        sc.payment_summary = None
+    if stale_convs:
+        db.commit()
+
     track_res = await mcp_client.call_tool("track_order", {"order_id": order_data["order_id"]})
     if track_res["ok"]:
         return track_res["data"]

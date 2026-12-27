@@ -20,13 +20,13 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
     const k = `${keyPrefix}-${idx++}`;
     if ((token.startsWith("**") && token.endsWith("**")) || (token.startsWith("__") && token.endsWith("__"))) {
       nodes.push(
-        <strong key={k} className="font-semibold text-slate-900">
+        <strong key={k} className="font-semibold text-slate-900 dark:text-white">
           {token.slice(2, -2)}
         </strong>
       );
     } else if (token.startsWith("`") && token.endsWith("`")) {
       nodes.push(
-        <code key={k} className="px-1 py-0.5 rounded bg-slate-200/80 font-mono text-[12px] text-slate-800">
+        <code key={k} className="px-1 py-0.5 rounded bg-slate-200/80 dark:bg-slate-700/80 font-mono text-[12px] text-slate-800 dark:text-slate-100">
           {token.slice(1, -1)}
         </code>
       );
@@ -68,10 +68,10 @@ export function SafeMarkdown({ content }: { content: string }) {
       const level = headingMatch[1].length;
       const cls =
         level === 1
-          ? "text-base font-bold text-slate-900 mt-2 mb-1"
+          ? "text-base font-bold text-slate-900 dark:text-white mt-2 mb-1"
           : level === 2
-          ? "text-sm font-bold text-slate-900 mt-2 mb-1"
-          : "text-sm font-semibold text-slate-800 mt-1.5 mb-0.5";
+          ? "text-sm font-bold text-slate-900 dark:text-white mt-2 mb-1"
+          : "text-sm font-semibold text-slate-800 dark:text-slate-200 mt-1.5 mb-0.5";
       blocks.push(
         <div key={`h-${i}`} className={cls}>
           {renderInline(headingMatch[2], `h-${i}`)}

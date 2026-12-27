@@ -23,7 +23,27 @@ def test_lang_detect_classifications_and_speed():
     hg = lang_detect.detect_language("Bhai, please add paneer dosa bina peanuts ke.")
     assert hg.lang == "hinglish"
     assert hg.use_english_local_tts is False
-    assert hg.tts_locale == "en-IN"
+    assert hg.tts_locale == "hi-IN"
+
+    # Noisy STT secondary confidences must NOT flip English/ambiguous text to Hindi/Hinglish
+    noisy_stt = [
+        {"language": "en", "confidence": 0.99},
+        {"language": "hi", "confidence": 0.947},
+        {"language": "mr", "confidence": 0.922},
+    ]
+    amb = lang_detect.detect_language("anything sweet.", stt_languages=noisy_stt)
+    assert amb.lang == "en"
+    assert amb.tts_locale == "en-IN"
+
+    # Explicit language switch requests always take precedence
+    assert lang_detect.detect_language("Hindi me bolo.").lang == "hi"
+    assert lang_detect.detect_language("Please speak in Hindi.").lang == "hi"
+    assert lang_detect.detect_language("हिंदी में बोलो।").lang == "hi"
+    assert lang_detect.detect_language("English me bolo.").lang == "en"
+    assert lang_detect.detect_language("Can you speak in English?").lang == "en"
+    assert lang_detect.detect_language("use this card.").lang == "en"
+    assert lang_detect.detect_language("I see your saved card 'Payal' ending in 4242. Do you want to use that card for ₹126?").lang == "en"
+    assert lang_detect.detect_language("फुललं चांगलं पण मी इंग्लिश बोलते.").lang == "en"
 
     hi_latn = lang_detect.detect_language("moongfali nahi chahiye sirf veg dikhao")
     assert hi_latn.lang == "hi-latn"
@@ -128,8 +148,9 @@ def test_stt_provider_sarvam_and_groq_with_local_fallback(monkeypatch):
     with patch.object(stt, "_transcribe_groq", return_value="masala dosa under 300"):
         assert stt.transcribe_pcm16(pcm, 16000) == "masala dosa under 300"
 
-    # 3. Sarvam failure falls back cleanly to local Faster-Whisper
+    # 3. Sarvam failure falls back cleanly to local Faster-Whisper when Cartesia is not configured
     monkeypatch.setenv("STT_PROVIDER", "sarvam")
+    monkeypatch.delenv("CARTESIA_API_KEY", raising=False)
     fake_model = SimpleNamespace(
         transcribe=lambda *args, **kwargs: ([SimpleNamespace(text="local fallback")], None)
     )
@@ -148,7 +169,7 @@ def test_voice_status_reports_provider_and_lang_detector(monkeypatch):
     assert data["stt_provider"] == "sarvam"
     assert data["stt_model"] == "saaras:v4"
     assert data["stt_mode"] == "codemix"
-    assert data["tts_fallback"] in ("browser", "cartesia -> browser")
+    assert data["tts_fallback"] in ("browser", "cartesia", "sarvam", "none", "cartesia -> browser")
     assert data["lang_detector"] == "heuristic-hinglish-v1"
 
 
@@ -157,3 +178,126 @@ def test_stt_drops_punctuation_only_hallucinations():
     assert stt._sanitize_transcript("... --- !!!") == ""
     assert stt._sanitize_transcript("I want to eat something sweet.") == "I want to eat something sweet."
     assert stt._sanitize_transcript("मुझे पनीर डोसा चाहिए") == "मुझे पनीर डोसा चाहिए"
+
+
+@pytest.mark.asyncio
+async def test_cartesia_forced_stt_and_tts(monkeypatch):
+    pcm = _make_loud_pcm()
+    monkeypatch.setenv("SARVAM_API_KEY", "test-sarvam-key")
+    monkeypatch.setenv("CARTESIA_API_KEY", "test-cartesia-key")
+    monkeypatch.setenv("STT_PROVIDER", "cartesia")
+    monkeypatch.setenv("TTS_PROVIDER", "cartesia")
+
+    # STT directly uses Cartesia and does not call Sarvam
+    with patch.object(stt, "_transcribe_sarvam") as mock_s_stt:
+        with patch.object(stt, "_transcribe_cartesia_pcm", return_value=("one masala dosa please", [{"language": "en", "confidence": 1.0}])) as mock_c_stt:
+            assert stt.transcribe_pcm16(pcm, 16000) == "one masala dosa please"
+            mock_c_stt.assert_called_once()
+            mock_s_stt.assert_not_called()
+
+    # TTS prefers Cartesia as primary (with Sarvam kept available as fallback) and does not call Sarvam when Cartesia succeeds
+    assert tts.sarvam_tts_available() is True
+    assert tts.preferred_tts_engine() == "cartesia"
+    with patch.object(tts, "synthesize_sarvam_wav") as mock_s_tts:
+        with patch.object(tts, "synthesize_cartesia_wav", return_value=b"RIFF_CART_FORCED") as mock_c_tts:
+            wav, engine, hit, _det = await tts.synthesize_routed_async("Cartesia test message.")
+            assert wav == b"RIFF_CART_FORCED"
+            assert engine == "cartesia"
+            assert hit is False
+            mock_c_tts.assert_called_once()
+            mock_s_tts.assert_not_called()
+
+    # /api/voice/status accurately reports Cartesia for both STT and TTS
+    client = TestClient(create_app())
+    r = client.get("/api/voice/status")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["stt_provider"] == "cartesia"
+    assert data["stt_engine"] == "cartesia"
+    assert data["stt_model"] == "ink-2"
+    assert data["tts_engine"] == "cartesia"
+    assert data["tts_fallback"] in ("sarvam", "none")
+
+
+@pytest.mark.asyncio
+async def test_cartesia_primary_sarvam_fallback_and_strict_error(monkeypatch):
+    monkeypatch.setenv("TTS_PROVIDER", "cartesia")
+    monkeypatch.setenv("CARTESIA_API_KEY", "test-cartesia-key")
+    monkeypatch.setenv("SARVAM_API_KEY", "test-sarvam-key")
+
+    # 1. Cartesia primary succeeds -> Sarvam not called
+    with patch.object(tts, "synthesize_sarvam_wav") as mock_s:
+        with patch.object(tts, "synthesize_cartesia_wav", return_value=b"RIFF_C_PRIMARY") as mock_c:
+            wav, engine, _hit, _det = await tts.synthesize_voice_tts_async("Unique cartesia primary test.")
+            assert wav == b"RIFF_C_PRIMARY"
+            assert engine == "cartesia"
+            mock_c.assert_called_once()
+            mock_s.assert_not_called()
+
+    # 2. Cartesia fails -> falls back to Sarvam
+    with patch.object(tts, "synthesize_cartesia_wav", side_effect=RuntimeError("cartesia down")):
+        with patch.object(tts, "synthesize_sarvam_wav", return_value=b"RIFF_S_FALLBACK") as mock_s:
+            wav, engine, _hit, _det = await tts.synthesize_voice_tts_async("Unique sarvam fallback test.")
+            assert wav == b"RIFF_S_FALLBACK"
+            assert engine == "sarvam"
+            mock_s.assert_called_once()
+
+    # 3. Both fail -> returns strict error (no browser/local fallback)
+    with patch.object(tts, "synthesize_cartesia_wav", side_effect=RuntimeError("cartesia down")):
+        with patch.object(tts, "synthesize_sarvam_wav", side_effect=RuntimeError("sarvam down")):
+            wav, engine, _hit, _det = await tts.synthesize_voice_tts_async("Unique both down test.")
+            assert wav is None
+            assert engine == "error"
+            assert "TTS model" in tts.TTS_ERROR_MESSAGE
+            assert "chat mode" in tts.TTS_ERROR_MESSAGE.lower()
+
+    # 4. Prerecorded Cartesia fillers exist for EN and HI
+    en_filler = tts.get_filler_wav("en")
+    hi_filler = tts.get_filler_wav("hi")
+    assert en_filler and en_filler.startswith(b"RIFF")
+    assert hi_filler and hi_filler.startswith(b"RIFF")
+
+    # 5. Prerecorded welcome clip loads without invoking live TTS
+    with patch.object(tts, "synthesize_cartesia_wav") as mock_c:
+        with patch.object(tts, "synthesize_sarvam_wav") as mock_s:
+            clip = tts.get_welcome_clip()
+            assert clip is not None
+            text, wav = clip
+            assert len(text) > 10 and wav.startswith(b"RIFF")
+            mock_c.assert_not_called()
+            mock_s.assert_not_called()
+
+
+def test_stt_sarvam_falls_back_to_cartesia_before_local(monkeypatch):
+    pcm = _make_loud_pcm()
+    monkeypatch.setenv("STT_PROVIDER", "sarvam")
+    monkeypatch.setenv("SARVAM_API_KEY", "test-sarvam-key")
+    monkeypatch.setenv("CARTESIA_API_KEY", "test-cartesia-key")
+    with patch.object(stt, "_transcribe_sarvam", side_effect=RuntimeError("sarvam down")):
+        with patch.object(stt, "_transcribe_cartesia_pcm", return_value=("cartesia fallback ok", [])) as mock_c_stt:
+            assert stt.transcribe_pcm16(pcm, 16000) == "cartesia fallback ok"
+            mock_c_stt.assert_called_once()
+
+
+def test_hindi_constraints_and_language_prompts():
+    from backend.app.genie.constraints import extract_constraints
+    from backend.app.genie.prompts import build_system_prompt
+
+    c = extract_constraints("भाई, मुझे एक मसाला डोसा चाहिए बिना मूंगफली के और दूध से एलर्जी है")
+    assert "peanut" in c.allergens
+    assert "dairy" in c.allergens
+
+    c2 = extract_constraints("भाई, please add paneer dosa बिना peanuts के।")
+    assert "peanut" in c2.allergens
+
+    p_hi = build_system_prompt(city="Pune", effective_diet="veg", effective_allergens=[], budget=500, cart_summary=None, reply_lang="hi")
+    assert "Devanagari" in p_hi and "Do NOT reply in English" in p_hi
+
+    p_en = build_system_prompt(city="Pune", effective_diet="veg", effective_allergens=[], budget=500, cart_summary=None, reply_lang="en")
+    assert "English only" in p_en and "default language" in p_en
+
+    p_default = build_system_prompt(city="Pune", effective_diet="veg", effective_allergens=[], budget=500, cart_summary=None, reply_lang=None)
+    assert "English only" in p_default and "default language" in p_default
+
+    p_hg = build_system_prompt(city="Pune", effective_diet="veg", effective_allergens=[], budget=500, cart_summary=None, reply_lang="hinglish")
+    assert "Hinglish" in p_hg and "do NOT switch to pure English" in p_hg

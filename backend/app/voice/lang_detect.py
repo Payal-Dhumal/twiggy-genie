@@ -27,18 +27,34 @@ _HINDI_MARKERS = frozenset(
         "main", "mein", "hum", "aap", "aapko", "mujhe", "mujhko", "mera", "meri", "mere", "hamara",
         "use", "isko", "iska", "iske", "uska", "uske", "wala", "wale", "wali",
         "raha", "rahi", "rahe", "hoga", "hogi", "honge",
-        "ki", "ke", "ka", "ko", "se", "toh", "to", "bhi", "kuch", "bahut", "bohot", "thoda", "zyada",
-        "abhi", "jaldi", "haan", "han", "ha", "ji", "theek", "thik", "accha", "acha", "pakka", "bhai",
-        "chahiye", "chaiye", "de", "do", "dena", "dijiye", "batao", "dikhao", "mangao", "order",
-        "andar", "kam", "teekha", "tikha", "meetha", "mitha", "garam", "thanda", "khana", "khaana",
+        "ki", "ke", "ka", "ko", "se", "toh", "to", "bhi", "kuch", "bahut", "bohot", "thoda", "thodi", "zyada", "zyaada",
+        "abhi", "jaldi", "haan", "han", "ha", "ji", "theek", "thik", "accha", "acha", "pakka", "bhai", "yaar", "dost",
+        "chahiye", "chaiye", "chahie", "de", "do", "dena", "dijiye", "batao", "bata", "bataiye", "dikhao", "mangao", "mangwao", "order",
+        "bolo", "bol", "bolna", "boli", "boliye", "baat", "samajh", "samjha", "sun", "suno", "hindi", "hinglish",
+        "andar", "kam", "teekha", "tikha", "meetha", "mitha", "garam", "thanda", "khana", "khaana", "sasta", "mehenga",
+        "ek", "teen", "char", "paanch", "pehle", "baad", "waala", "waali", "waale",
         # Food / allergen terms commonly spoken in Roman Hindi
         "moongfali", "mungfali", "doodh", "dudh", "kaju", "badam", "anda", "ande", "jhinga", "maida",
         "namak", "mirch", "pyaaz", "pyaz", "lahsun", "lehsun", "shakahari",
     }
 )
 
+# Explicit language-switch requests (always take precedence over word-count heuristics)
+_REQUEST_HINDI_RE = re.compile(
+    r"(?:\bhindi\s+(?:me|mein|mai)\b|\b(?:speak|talk|reply|respond|answer|switch|converse)\s+(?:in|to)\s+hindi\b|हिंदी\s+में)",
+    re.I,
+)
+_REQUEST_ENGLISH_RE = re.compile(
+    r"(?:\benglish\s+(?:me|mein|mai)\b|\b(?:speak|talk|reply|respond|answer|switch|converse)\s+(?:in|to)\s+english\b|(?:अंग्रे[ज़ज]ी|इंग्लिश)\s+(?:में|बोल|चाहिए|प्ली[जज़]))",
+    re.I,
+)
+_REQUEST_HINGLISH_RE = re.compile(
+    r"(?:\bhinglish\s+(?:me|mein|mai)\b|\b(?:speak|talk|reply|respond|answer|switch|converse)\s+(?:in|to)\s+hinglish\b)",
+    re.I,
+)
+
 # Remove ambiguous overlap with English so pure English ordering phrases stay `en`
-_AMBIGUOUS_EXCLUDE = frozenset({"order", "to", "ho"})
+_AMBIGUOUS_EXCLUDE = frozenset({"order", "to", "ho", "use", "the", "do"})
 _STRICT_HINDI_MARKERS = _HINDI_MARKERS - _AMBIGUOUS_EXCLUDE
 
 _ENGLISH_MARKERS = frozenset(
@@ -72,10 +88,26 @@ class LangDetection:
         }
 
 
-def detect_language(text: str) -> LangDetection:
-    """Classify text into en / hinglish / hi-latn / hi in < 0.1 ms with zero models."""
+def detect_language(
+    text: str,
+    *,
+    stt_languages: list[dict[str, object]] | None = None,
+) -> LangDetection:
+    """Classify text into en / hinglish / hi-latn / hi in < 0.1 ms with zero models.
+
+    When `stt_languages` (e.g. Cartesia `ink-preview` confidence list) is provided,
+    it is used to disambiguate short or mixed-script utterances cleanly.
+    """
     if not text or not text.strip():
         return LangDetection(lang="en", confidence=0.5, tts_locale="en-IN", use_english_local_tts=True)
+
+    # 0. Explicit language-switch requests always win
+    if _REQUEST_ENGLISH_RE.search(text):
+        return LangDetection(lang="en", confidence=0.99, tts_locale="en-IN", use_english_local_tts=True)
+    if _REQUEST_HINGLISH_RE.search(text):
+        return LangDetection(lang="hinglish", confidence=0.99, tts_locale="hi-IN", use_english_local_tts=False)
+    if _REQUEST_HINDI_RE.search(text):
+        return LangDetection(lang="hi", confidence=0.99, tts_locale="hi-IN", use_english_local_tts=False)
 
     has_devanagari = bool(_DEVANAGARI_RE.search(text))
     words = _LATIN_WORD_RE.findall(text.lower())
@@ -113,7 +145,7 @@ def detect_language(text: str) -> LangDetection:
         return LangDetection(
             lang="hinglish",
             confidence=round(conf, 2),
-            tts_locale="en-IN",
+            tts_locale="hi-IN",
             use_english_local_tts=False,
             hindi_hits=hi_hits,
             english_hits=en_hits,
@@ -143,14 +175,15 @@ def detect_language(text: str) -> LangDetection:
             english_hits=en_hits,
         )
 
-    # Ambiguous short text: only flip to Hinglish when strong phonetic digraphs appear
-    if phonetic_hits >= 2 and len(words) <= 4:
+    # Ambiguous short Latin text defaults to English (never let noisy STT secondary
+    # confidences like hi=0.94 on Indian-accented English flip an English turn to Hindi).
+    if phonetic_hits >= 2 and len(words) <= 4 and hi_hits > 0:
         return LangDetection(
             lang="hinglish",
             confidence=0.60,
-            tts_locale="en-IN",
+            tts_locale="hi-IN",
             use_english_local_tts=False,
-            hindi_hits=0,
+            hindi_hits=hi_hits,
             english_hits=0,
         )
 
