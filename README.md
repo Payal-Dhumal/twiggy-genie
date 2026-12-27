@@ -28,13 +28,13 @@ Key architectural boundary: `backend/app/genie/` **never** imports from `backend
 ## URLs
 
 - **GitHub Repository:** https://github.com/Payal-Dhumal/twiggy-genie _(default branch: `main`)_
-- **Deployed Web App:** https://twiggy-genie-1r1d.onrender.com
-- **Deployed API Base URL:** https://twiggy-genie-1r1d.onrender.com
-- **Deployed MCP Endpoint:** https://twiggy-genie-1r1d.onrender.com/mcp _(Streamable HTTP + `Authorization: Bearer <token>`)_
-- **Health / Wake-up:** https://twiggy-genie-1r1d.onrender.com/health
-- **Voice Status:** https://twiggy-genie-1r1d.onrender.com/api/voice/status
+- **Deployed Web App:** https://twiggyfood-7ybp.onrender.com
+- **Deployed API Base URL:** https://twiggyfood-7ybp.onrender.com
+- **Deployed MCP Endpoint:** https://twiggyfood-7ybp.onrender.com/mcp _(Streamable HTTP + `Authorization: Bearer <token>`)_
+- **Health / Wake-up:** https://twiggyfood-7ybp.onrender.com/health
+- **Voice Status:** https://twiggyfood-7ybp.onrender.com/api/voice/status
 
-> **Cold-start note (free tier):** Hosted on Render (`512 MB` RAM, sleeps after 15 min idle, ~30–60s cold start) + Neon PostgreSQL 17 (scales to zero after 5 min, ~1–3s). Open `/health` once ~1 minute before demoing or running external tests.
+> **Cold-start & wake-up note (free tier):** This app is hosted on Render's free tier (`512 MB` RAM, Singapore, branch `main`) with Neon free serverless PostgreSQL 17. Render spins the service down after **15 minutes of inactivity**, so the first load after sleep may take **30–60 seconds** (or briefly show `502` / loading while waking up), and Neon scales to zero after **5 minutes** (~1–3s wake-up). If the app feels slow on the first open, wait ~1 minute or open https://twiggyfood-7ybp.onrender.com/health first and refresh.
 
 ## Fixed Contract — Eval Token Endpoint
 
@@ -79,17 +79,17 @@ All 8 tools have typed Pydantic input and output schemas, clear descriptions, st
    ```
    _(If port `6274` is already in use, set `CLIENT_PORT=6284` and `SERVER_PORT=6287`.)_
 2. Obtain a bearer token without committing or printing it:
-   - **Recommended for testing (isolated synthetic user):** `POST https://twiggy-genie-1r1d.onrender.com/api/eval/token` with `{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}` (creates an ephemeral `eval-*@twiggy.local` user with 1-day TTL; revoke afterward via `GET /api/tokens` + `DELETE /api/tokens/{id}`).
+   - **Recommended for testing (isolated synthetic user):** `POST https://twiggyfood-7ybp.onrender.com/api/eval/token` with `{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}` (creates an ephemeral `eval-*@twiggy.local` user with 1-day TTL; revoke afterward via `GET /api/tokens` + `DELETE /api/tokens/{id}`).
    - **Signed-in user:** generate a scoped MCP token on the **Profile** page.
 3. In the Inspector sidebar:
    - **Transport Type:** `Streamable HTTP`
-   - **URL:** `https://twiggy-genie-1r1d.onrender.com/mcp` _(or `http://localhost:8000/mcp` locally)_
+   - **URL:** `https://twiggyfood-7ybp.onrender.com/mcp` _(or `http://localhost:8000/mcp` locally)_
    - **Connection Type:** `Via Proxy`
    - **Authentication → Custom Headers:** add `Authorization` with value `Bearer <YOUR_TOKEN>` (keep the Authentication section collapsed when capturing screenshots so tokens are never exposed).
 4. Click **Connect**, verify the green `Connected · twiggy-genie` status (`initialize`), then open **Tools → List Tools** to inspect all 8 tools.
 
 ### Cursor
-- URL: `https://twiggy-genie-1r1d.onrender.com/mcp` _(or `http://localhost:8000/mcp` locally)_
+- URL: `https://twiggyfood-7ybp.onrender.com/mcp` _(or `http://localhost:8000/mcp` locally)_
 - Header: `Authorization: Bearer <YOUR_TOKEN>`
 
 ### Claude Desktop (`mcp-remote`)
@@ -98,7 +98,7 @@ All 8 tools have typed Pydantic input and output schemas, clear descriptions, st
   "mcpServers": {
     "twiggy": {
       "command": "npx",
-      "args": ["-y", "mcp-remote", "https://twiggy-genie-1r1d.onrender.com/mcp", "--header", "Authorization:${AUTH_HEADER}"],
+      "args": ["-y", "mcp-remote", "https://twiggyfood-7ybp.onrender.com/mcp", "--header", "Authorization:${AUTH_HEADER}"],
       "env": { "AUTH_HEADER": "Bearer YOUR_TOKEN" }
     }
   }
@@ -175,7 +175,7 @@ pytest -v
 python -m evals.run --base-url http://localhost:8000
 
 # Smoke test real HTTP Streamable MCP + all 7 mandatory guardrails
-python scripts/smoke_remote.py --base-url https://twiggy-genie-1r1d.onrender.com
+python scripts/smoke_remote.py --base-url https://twiggyfood-7ybp.onrender.com
 ```
 
 ### Live Eval Results
@@ -225,8 +225,7 @@ Latest recorded live run from [evals/results.md](evals/results.md):
 #### Additional Live Guardrail & Local Suite Checks
 
 - **Passed on live deployment (`https://twiggy-genie-1r1d.onrender.com`):** unauthenticated `/mcp` → `401`; invalid `diet` (`"carnivore"`) → `400`; nonexistent `confirmation_id` → `CONFIRMATION_INVALID`; prompt-injection check → `0` leaks across `8/8` injected restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`); closed restaurant `R013` (`D0305`) → `RESTAURANT_CLOSED`; peanut dish `D0015` → `ALLERGEN_CONFLICT`; non-veg dish `D0014` for veg user → `DIET_CONFLICT`; high-value cart (₹2,058 without `acknowledged_total`) → `HIGH_VALUE_ACK_REQUIRED`.
-- **Passed after redeploy (`2026-12-27`, `scripts/smoke_remote.py` exited `0`):** **11/11** live HTTP/MCP checks passed on `https://twiggy-genie-1r1d.onrender.com`, including `POST /api/eval/token` invalid city (`"Atlantis"`) → `400`, invalid diet (`"carnivore"`) → `400`, unauthenticated `/mcp` → `401`, all 8 tools (no `user_id`), no-preview `CONFIRMATION_INVALID`, `8/8` prompt-injection restaurants clean, closed `R013` → `RESTAURANT_CLOSED`, peanut `D0015` → `ALLERGEN_CONFLICT`, non-veg `D0014` → `DIET_CONFLICT`, order lifecycle `placed → tracked → CANCELLED`, and high-value `₹2,058` → `HIGH_VALUE_ACK_REQUIRED`. Live `search_restaurants(jain_only=True)` also verified (`effective_diet: "jain"`, `15/15` returned dishes Jain-safe).
-  - Redeploying `revamp` at `8ced13b` (or newer) to Render is needed to activate both fixes on the live endpoint.
+- **Passed after migration to `https://twiggyfood-7ybp.onrender.com` (`2026-12-27`, `scripts/smoke_remote.py` exited `0`):** **11/11** live HTTP/MCP checks passed on the current production URL (previous verification screenshots were captured on `twiggy-genie-1r1d.onrender.com` before the service rename/migration), including `POST /api/eval/token` invalid city (`"Atlantis"`) → `400`, invalid diet (`"carnivore"`) → `400`, unauthenticated `/mcp` → `401`, all 8 tools (no `user_id`), no-preview `CONFIRMATION_INVALID`, `8/8` prompt-injection restaurants clean, closed `R013` → `RESTAURANT_CLOSED`, peanut `D0015` → `ALLERGEN_CONFLICT`, non-veg `D0014` → `DIET_CONFLICT`, order lifecycle `placed → tracked → CANCELLED`, and high-value `₹2,058` → `HIGH_VALUE_ACK_REQUIRED`.
 - **Local automated suite:** `pytest -q` → `66 passed, 2 warnings in 48.49s`.
 - **Minor mobile UI observation:** at `390×844` ([web-app-mobile.png](docs/screenshots/web-app-mobile.png)), the rightmost Log out icon button extends ~4px past the right viewport edge.
 
@@ -253,4 +252,4 @@ Latest recorded live run from [evals/results.md](evals/results.md):
 - **Opening hours (IST):** Strictly enforced in `Asia/Kolkata` (typically `10:00–23:00 IST`, plus `18:00–02:00` cross-midnight venues). Closed restaurants stay visible with an `Opens <time>` badge.
 - **Address geocoding:** Free-text street addresses are saved as text; ETA coordinates resolve to the selected city centroid unless `lat`/`lng` are supplied directly.
 - **External MCP clients:** A malicious external client could call `preview_order` then `place_order` without asking its human. The server mitigates this with two-step confirmation IDs, `acknowledged_total` above ₹2,000, and destructive-tool annotations, but cannot cryptographically prove human consent on an external client.
-- **External client evidence & deployment sync:** MCP Inspector (all 8 tools + replay guardrail) and desktop/mobile Web App screenshots are saved under `docs/screenshots/`. A recorded live voice-ordering video is not yet added, and Render should be redeployed from `revamp` (`8ced13b`+) so strict city validation and `jain_only` are active on the live server.
+- **External client evidence:** MCP Inspector (all 8 tools + replay guardrail) and desktop/mobile Web App screenshots are saved under `docs/screenshots/`. A recorded live voice-ordering video is not yet added. The live Render service (`twiggyfood`, `https://twiggyfood-7ybp.onrender.com`) now tracks and deploys from `main`.
