@@ -190,6 +190,57 @@ function FoodRecommendationCards({
   );
 }
 
+function summarizeToolResult(item: ToolTraceItem): string | null {
+  const res = item.result as Record<string, any> | undefined;
+  if (!res || typeof res !== "object") return null;
+  if (item.ok === false) {
+    const code = res.code ? `${res.code}: ` : "";
+    const msg = typeof res.message === "string" ? res.message : "Blocked";
+    return `${code}${msg}`.slice(0, 140);
+  }
+  switch (item.name) {
+    case "search_restaurants": {
+      const rests = Array.isArray(res.restaurants) ? res.restaurants : [];
+      const dishCount = rests.reduce(
+        (sum: number, r: any) => sum + (Array.isArray(r?.matching_dishes) ? r.matching_dishes.length : 0),
+        0
+      );
+      return `${rests.length} restaurant${rests.length === 1 ? "" : "s"}, ${dishCount} dish${dishCount === 1 ? "" : "es"}${res.city ? ` in ${res.city}` : ""}`;
+    }
+    case "get_menu": {
+      const dishes = Array.isArray(res.dishes) ? res.dishes : [];
+      const hidden = typeof res.hidden_count === "number" && res.hidden_count > 0 ? ` (${res.hidden_count} hidden)` : "";
+      return `${res.restaurant_name || res.restaurant_id || "Menu"}: ${dishes.length} dish${dishes.length === 1 ? "" : "es"}${hidden}`;
+    }
+    case "add_to_cart":
+    case "view_cart": {
+      const items = Array.isArray(res.items) ? res.items : [];
+      if (items.length === 0) return "Cart is empty";
+      const qty = items.reduce((sum: number, it: any) => sum + Number(it?.quantity || 0), 0);
+      return `${qty} item${qty === 1 ? "" : "s"} · ₹${res.total ?? 0}${res.restaurant_name ? ` from ${res.restaurant_name}` : ""}`;
+    }
+    case "preview_order": {
+      const ref = typeof res.confirmation_id === "string" ? res.confirmation_id.slice(0, 8) : "";
+      const hv = res.needs_high_value_ack ? " · > ₹2,000" : "";
+      return `Preview ₹${res.total ?? 0} · ETA ${res.eta_minutes ?? "?"} min${ref ? ` (ref ${ref})` : ""}${hv}`;
+    }
+    case "place_order": {
+      const ref = typeof res.order_id === "string" ? res.order_id.slice(0, 8) : "";
+      return `Order ${ref || "placed"}: ${res.status || "PLACED"} · ₹${res.total ?? 0}`;
+    }
+    case "track_order": {
+      const ref = typeof res.order_id === "string" ? res.order_id.slice(0, 8) : "";
+      return `Order ${ref}: ${res.status || "unknown"} · ETA ${res.eta_minutes ?? "?"} min`;
+    }
+    case "cancel_order": {
+      const ref = typeof res.order_id === "string" ? res.order_id.slice(0, 8) : "";
+      return `Order ${ref}: ${res.status || "CANCELLED"}`;
+    }
+    default:
+      return null;
+  }
+}
+
 function ToolTraceBlock({ trace }: { trace: ToolTraceItem[] }) {
   const [open, setOpen] = useState(false);
   if (!trace.length) return null;
@@ -205,25 +256,37 @@ function ToolTraceBlock({ trace }: { trace: ToolTraceItem[] }) {
       </button>
       {open && (
         <div className="border-t border-slate-300 dark:border-slate-600 divide-y divide-slate-200 dark:divide-slate-700">
-          {trace.map((t, i) => (
-            <div key={i} className="p-2 space-y-1">
-              <div className="flex items-center gap-2">
-                <span className="font-mono font-semibold text-slate-800">{t.name}</span>
-                {t.ok !== undefined && (
-                  <span
-                    className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
-                      t.ok ? "bg-emerald-100 text-emerald-700" : "bg-red-100 text-red-700"
+          {trace.map((t, i) => {
+            const summary = summarizeToolResult(t);
+            return (
+              <div key={i} className="p-2 space-y-1">
+                <div className="flex items-center gap-2">
+                  <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">{t.name}</span>
+                  {t.ok !== undefined && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                        t.ok ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300" : "bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-300"
+                      }`}
+                    >
+                      {t.ok ? "ok" : "blocked"}
+                    </span>
+                  )}
+                </div>
+                <pre className="text-[11px] text-slate-600 dark:text-slate-300 overflow-x-auto whitespace-pre-wrap">
+                  {JSON.stringify(t.arguments, null, 2)}
+                </pre>
+                {summary && (
+                  <div
+                    className={`text-[11px] ${
+                      t.ok === false ? "text-red-600 dark:text-red-300" : "text-slate-500 dark:text-slate-400"
                     }`}
                   >
-                    {t.ok ? "ok" : "blocked"}
-                  </span>
+                    → {summary}
+                  </div>
                 )}
               </div>
-              <pre className="text-[11px] text-slate-600 overflow-x-auto whitespace-pre-wrap">
-                {JSON.stringify(t.arguments, null, 2)}
-              </pre>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>
@@ -311,10 +374,19 @@ export function ChatView({
   const voicePreviewInTurnRef = useRef(false);
   const endRef = useRef<HTMLDivElement>(null);
   const ordersRef = useRef<HTMLDivElement>(null);
+  const seenOrderStatusRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     api.getCart().then(setCart).catch(() => {});
-    api.listOrders().then(setOrders).catch(() => {});
+    api
+      .listOrders()
+      .then((list) => {
+        for (const o of list) {
+          seenOrderStatusRef.current.add(`${o.order_id}:${o.status}`);
+        }
+        setOrders(list);
+      })
+      .catch(() => {});
     api.getUsualOrder().then(setUsual).catch(() => {});
   }, []);
 
@@ -329,7 +401,7 @@ export function ChatView({
       .catch(() => {});
   }, [profile.city]);
 
-  // Push live updates over SSE (Bug 4: no setInterval polling)
+  // Push live updates over SSE into Orders, Cart drawer, and Chat feed (deduplicated across reconnects)
   const hasActiveOrder = orders.some(
     (o) => o.status !== "DELIVERED" && o.status !== "CANCELLED"
   );
@@ -341,10 +413,29 @@ export function ChatView({
           const rest = prev.filter((x) => x.order_id !== updated.order_id);
           return [updated, ...rest];
         });
+        onOrderUpdated?.(updated);
+        const key = `${updated.order_id}:${updated.status}`;
+        if (!seenOrderStatusRef.current.has(key)) {
+          seenOrderStatusRef.current.add(key);
+          if (updated.status !== "PLACED") {
+            const etaSuffix =
+              updated.status !== "DELIVERED" && updated.status !== "CANCELLED"
+                ? ` · ETA ${updated.eta_minutes} min`
+                : "";
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: `ord-upd-${updated.order_id}-${updated.status}`,
+                role: "assistant",
+                content: `Order update (${updated.order_id.slice(0, 8)}): ${updated.restaurant_name} is now **${updated.status}**${etaSuffix}.`,
+              },
+            ]);
+          }
+        }
       },
     });
     return unsubscribe;
-  }, [hasActiveOrder]);
+  }, [hasActiveOrder, onOrderUpdated]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -431,6 +522,7 @@ export function ChatView({
         },
         onOrderStatus: (o) => {
           if (o && Array.isArray(o.timeline) && Array.isArray(o.items)) {
+            seenOrderStatusRef.current.add(`${o.order_id}:${o.status}`);
             setOrders((prev) => {
               const rest = prev.filter((x) => x.order_id !== o.order_id);
               return [o, ...rest];
@@ -613,6 +705,7 @@ export function ChatView({
       setPreview(null);
       setPaymentUI(null);
       setHighValueAckStep(false);
+      seenOrderStatusRef.current.add(`${placed.order_id}:${placed.status}`);
       setLastPlacedOrder(placed);
       setHighlightedOrderId(placed.order_id);
       onOrderUpdated?.(placed);
@@ -830,6 +923,7 @@ export function ChatView({
       case "order_status":
         if (data && Array.isArray(data.timeline) && Array.isArray(data.items)) {
           const placed = data as Order;
+          seenOrderStatusRef.current.add(`${placed.order_id}:${placed.status}`);
           setOrders((prev) => [placed, ...prev.filter((x) => x.order_id !== placed.order_id)]);
           setLastPlacedOrder(placed);
           setHighlightedOrderId(placed.order_id);

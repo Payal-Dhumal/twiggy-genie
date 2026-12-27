@@ -36,6 +36,7 @@ class SearchRestaurantsInput(BaseModel):
     query: str | None = None
     cuisine: str | None = None
     veg_only: bool | None = None
+    jain_only: bool | None = None
     max_price: int | None = Field(default=None, ge=0)
     min_rating: float | None = Field(default=None, ge=0, le=5)
     max_eta_minutes: int | None = Field(default=None, ge=1)

@@ -235,6 +235,14 @@ async def chat_endpoint(
             )
 
     mcp_client = MCPToolClient(mcp_url=mcp_url, bearer_token=mcp_token, transport=transport)
+    city = profile.city if profile else "Bengaluru"
+    suggestion_context: str | None = None
+    try:
+        from backend.app.suggestions.context import build_suggestions, fetch_weather_cached
+
+        suggestion_context = build_suggestions(city, weather=fetch_weather_cached(city)).get("context_line")
+    except Exception:
+        suggestion_context = None
 
     async def event_gen():
         async for chunk in run_genie_turn(
@@ -243,12 +251,13 @@ async def chat_endpoint(
             message=safe_message,
             conversation_id=payload.conversation_id,
             mcp_client=mcp_client,
-            profile_city=profile.city if profile else "Bengaluru",
+            profile_city=city,
             profile_diet=profile.diet if profile else "nonveg",
             profile_allergens=list(profile.allergens_json or []) if profile else [],
             profile_budget=profile.default_budget if profile else None,
             confirm_button=payload.confirm_button,
             cancel_preview=payload.cancel_preview,
+            suggestion_context=suggestion_context,
         ):
             yield chunk
 

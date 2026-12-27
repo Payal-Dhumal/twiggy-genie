@@ -185,6 +185,26 @@ def normalize_allergens(allergens: Iterable[str] | None) -> list[str]:
     return sorted(result)
 
 
+SUPPORTED_CITIES: tuple[str, ...] = (
+    "Bengaluru",
+    "Chennai",
+    "Delhi",
+    "Hyderabad",
+    "Mumbai",
+    "Pune",
+)
+
+
+def validate_city(city: str | None) -> str:
+    """Validate and canonicalize a city against the 6 supported Twiggy cities."""
+    if not city or not str(city).strip():
+        raise ValueError(f"City is required. Supported cities: {', '.join(SUPPORTED_CITIES)}.")
+    key = str(city).strip().lower()
+    if key in CITY_ALIASES:
+        return CITY_ALIASES[key]
+    raise ValueError(f"Unsupported city: {city!r}. Supported cities: {', '.join(SUPPORTED_CITIES)}.")
+
+
 def normalize_city(city: str) -> str:
     key = city.strip().lower()
     if key in CITY_ALIASES:

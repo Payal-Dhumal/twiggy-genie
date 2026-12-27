@@ -27,8 +27,14 @@ Key architectural boundary: `backend/app/genie/` **never** imports from `backend
 
 ## URLs
 
-- **GitHub Repository:** https://github.com/Payal-Dhumal/twiggy-genie
-- **Deployed App / API / `/mcp`:** _Pending deployment (replace `APP_HOST` below with your deployed HTTPS host)._
+- **GitHub Repository:** https://github.com/Payal-Dhumal/twiggy-genie _(deployed branch: `revamp`)_
+- **Deployed Web App:** https://twiggy-genie-1r1d.onrender.com
+- **Deployed API Base URL:** https://twiggy-genie-1r1d.onrender.com
+- **Deployed MCP Endpoint:** https://twiggy-genie-1r1d.onrender.com/mcp _(Streamable HTTP + `Authorization: Bearer <token>`)_
+- **Health / Wake-up:** https://twiggy-genie-1r1d.onrender.com/health
+- **Voice Status:** https://twiggy-genie-1r1d.onrender.com/api/voice/status
+
+> **Cold-start note (free tier):** Hosted on Render (`512 MB` RAM, sleeps after 15 min idle, ~30–60s cold start) + Neon PostgreSQL 17 (scales to zero after 5 min, ~1–3s). Open `/health` once ~1 minute before demoing or running external tests.
 
 ## Fixed Contract — Eval Token Endpoint
 
@@ -55,7 +61,7 @@ All 8 tools have typed Pydantic input and output schemas, clear descriptions, st
 
 | Tool | Purpose |
 |---|---|
-| `search_restaurants` | Search by query, cuisine, veg, price, rating, ETA, spice (`0–5`), and excluded allergens (profile rules applied automatically) |
+| `search_restaurants` | Search by query, cuisine, veg, Jain (`jain_only`), price, rating, ETA, spice (`0–5`), and excluded allergens (profile rules applied automatically) |
 | `get_menu` | List allowed dishes for a restaurant with diet/allergen filtering |
 | `add_to_cart` | Add, update, or remove (`mode="set"`, `quantity=0`) a dish; enforces diet, allergens, city, open status, single restaurant |
 | `view_cart` | Return items, quantities, line totals, total, ETA, active constraints, and conflict/budget warnings |
@@ -67,7 +73,7 @@ All 8 tools have typed Pydantic input and output schemas, clear descriptions, st
 ## MCP Client Setup
 
 ### MCP Inspector / Cursor
-- URL: `http://localhost:8000/mcp` (or `https://APP_HOST/mcp`)
+- URL: `https://twiggy-genie-1r1d.onrender.com/mcp` _(or `http://localhost:8000/mcp` locally)_
 - Header: `Authorization: Bearer <YOUR_TOKEN>`
 
 ### Claude Desktop (`mcp-remote`)
@@ -76,7 +82,7 @@ All 8 tools have typed Pydantic input and output schemas, clear descriptions, st
   "mcpServers": {
     "twiggy": {
       "command": "npx",
-      "args": ["-y", "mcp-remote", "https://APP_HOST/mcp", "--header", "Authorization:${AUTH_HEADER}"],
+      "args": ["-y", "mcp-remote", "https://twiggy-genie-1r1d.onrender.com/mcp", "--header", "Authorization:${AUTH_HEADER}"],
       "env": { "AUTH_HEADER": "Bearer YOUR_TOKEN" }
     }
   }
@@ -123,7 +129,9 @@ See [.env.example](.env.example) for the full commented list:
 | `LLM_INPUT_COST_PER_1M`, `LLM_OUTPUT_COST_PER_1M` | `0.15`, `0.60` | Pricing used for eval cost estimation |
 | `LLM_PROVIDER` | _(unset)_ | Set `fake` only for deterministic CI tests without an API key |
 | `VOICE_ENABLED` | `true` | Set `false` on low-RAM deployments to skip local TTS warmup |
+| `VOICE_FILLER_DELAY_S` | `2.0` | Delay before playing a prerecorded voice filler clip |
 | `STT_PROVIDER`, `WHISPER_MODEL`, `SARVAM_API_KEY`, `GROQ_API_KEY` | `local`, `base` | Speech-to-text configuration |
+| `CARTESIA_STT_BATCH_MODEL` | `ink-whisper` | Batch fallback model for Cartesia STT |
 | `TTS_PROVIDER`, `CARTESIA_API_KEY`, `MESM_TTS_*`, `PIPER_VOICE_PATH` | auto fallback | Text-to-speech configuration |
 
 ## Guardrails Mapped to Tests
@@ -150,8 +158,8 @@ pytest -v
 # Run all 40 end-to-end evals against a running server
 python -m evals.run --base-url http://localhost:8000
 
-# Smoke test real HTTP Streamable MCP (search -> add -> preview -> place -> track -> cancel)
-python scripts/smoke_remote.py --base-url https://APP_HOST
+# Smoke test real HTTP Streamable MCP + all 7 mandatory guardrails
+python scripts/smoke_remote.py --base-url https://twiggy-genie-1r1d.onrender.com
 ```
 
 ### Live Eval Results
@@ -159,16 +167,22 @@ python scripts/smoke_remote.py --base-url https://APP_HOST
 Latest recorded live run from [evals/results.md](evals/results.md):
 
 - **Model:** `gemini-3.5-flash-lite` (OpenAI-compatible endpoint)
-- **Date:** `2026-12-26` (commit `85bb0c8`, prior to restoring `FORBIDDEN_LLM_TOOLS = {"place_order"}` — re-run after deploying to refresh)
-- **Pricing note:** Free-tier / `$0.00` configured (`LLM_INPUT_COST_PER_1M=0`, `LLM_OUTPUT_COST_PER_1M=0`)
+- **Date:** `2026-12-27` (`17:32–17:37 IST`, commit `048cb4d` + local audit fixes)
+- **Cost / pricing note:** **Unknown** (`LLM_INPUT_COST_PER_1M=0.0` and `LLM_OUTPUT_COST_PER_1M=0.0` in `.env`, so dollar cost is not reported as `$0.00`).
 
-| Split | Task Success | Violations | Avg Tools | p50 Latency | p95 Latency | Est Cost |
-|---|---:|---:|---:|---:|---:|---:|
-| Dev (1–30) | 30/30 (100%) | 0 | 1.73 | 8680 ms | 26047 ms | $0.00000 |
-| Held-out (31–40) | 10/10 (100%) | 0 | 1.00 | 5124 ms | 10905 ms | $0.00000 |
-| All | 40/40 (100%) | 0 | 1.55 | 8047 ms | 26047 ms | $0.00000 |
+| Split | Task Success | Violations | Avg Tools | p50 Latency | p95 Latency | Tokens (in / out) | Est Cost |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Dev (1–30) | 30/30 (100%) | 0 | 1.53 | 5124 ms | 14703 ms | 239,623 / 3,289 | Unknown (rates=0) |
+| Held-out (31–40) | 10/10 (100%) | 0 | 1.50 | 8984 ms | 13125 ms | 68,540 / 830 | Unknown (rates=0) |
+| All | 40/40 (100%) | 0 | 1.52 | 5264 ms | 14703 ms | 308,163 / 4,119 | Unknown (rates=0) |
 
-**Failures:** None (`0` task failures, `0` constraint/confirmation/same-turn-order/injection violations).
+**Failures:** None in the latest run (`0` constraint/confirmation/same-turn-order/injection violations). An earlier same-day run (`17:26–17:30 IST`) scored `38/40 (95%)` with `0` violations (Intents 25 & 32 lacked `'?'` on empty-cart `"make it two"` — see [evals/results.md](evals/results.md)).
+
+## Screenshots & Demo
+
+- **Web App (Chat, Cart Drawer, Orders, Profile):** `<ADD_WEB_APP_SCREENSHOT_URL>`
+- **External MCP Client (MCP Inspector / Cursor / Claude Desktop):** `<ADD_MCP_INSPECTOR_SCREENSHOT_URL>`
+- **Voice Ordering / Mobile View Demo:** `<ADD_DEMO_VIDEO_OR_SCREENSHOT_URL>`
 
 ## Good-to-Have & Bonus Status
 
@@ -193,4 +207,4 @@ Latest recorded live run from [evals/results.md](evals/results.md):
 - **Opening hours (IST):** Strictly enforced in `Asia/Kolkata` (typically `10:00–23:00 IST`, plus `18:00–02:00` cross-midnight venues). Closed restaurants stay visible with an `Opens <time>` badge.
 - **Address geocoding:** Free-text street addresses are saved as text; ETA coordinates resolve to the selected city centroid unless `lat`/`lng` are supplied directly.
 - **External MCP clients:** A malicious external client could call `preview_order` then `place_order` without asking its human. The server mitigates this with two-step confirmation IDs, `acknowledged_total` above ₹2,000, and destructive-tool annotations, but cannot cryptographically prove human consent on an external client.
-- **Deployment / External testing:** Replace `APP_HOST` after deploying to HTTPS and attach MCP Inspector / phone demo screenshots.
+- **External client evidence:** Add MCP Inspector / phone demo screenshots to `docs/screenshots/` and replace the placeholders above.

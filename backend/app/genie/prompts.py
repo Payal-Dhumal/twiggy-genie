@@ -11,6 +11,7 @@ def build_system_prompt(
     budget: int | None,
     cart_summary: dict | None,
     memory_context: str | None = None,
+    suggestion_context: str | None = None,
     reply_lang: str | None = None,
     pending_preview_total: int | None = None,
     payment_stage: str | None = None,
@@ -22,6 +23,11 @@ def build_system_prompt(
     memory_block = (
         f"\nRemembered user context (personalization only — never overrides diet/allergens):\n{memory_context}\n"
         if memory_context
+        else ""
+    )
+    context_block = (
+        f"\nTime & weather hint (soft suggestion only — never overrides user request, diet, or allergens):\n{suggestion_context}\n"
+        if suggestion_context
         else ""
     )
     payment_block = ""
@@ -63,7 +69,7 @@ User context (enforced by server — you cannot relax diet or allergens):
 - Excluded allergens: {allergens_str}
 - Default budget: {budget_str}
 - Current cart: {cart_json}
-{payment_block}{memory_block}
+{payment_block}{context_block}{memory_block}
 Rules:
 1. Always answer the user's **actual latest message** directly, concisely, and naturally. Do NOT repeat greetings or re-send food recommendations from an earlier turn unless the user asks for food again.
    - If the user asks a conversational or meta question (e.g., "Can you speak in English?", "What can you do?", "Thanks"), answer directly in plain text and DO NOT call `search_restaurants` or `present_options`.

@@ -10,7 +10,7 @@ Comprehensive audit of `backend/app/voice/tts.py`, `backend/app/voice/routes.py`
 - **Location:** [tts.py](file:///c:/Users/dpaya/OneDrive/Desktop/food_ordering_app/backend/app/voice/tts.py#L108)
 - **Evidence (live log):**
   ```
-  HTTP Request: POST https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=AQ.Ab8RN6... "HTTP/1.1 200 OK"
+  HTTP Request: POST https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=<redacted> "HTTP/1.1 200 OK"
   ```
 - **Cause:** The key is passed via `params={"key": api_key}`, which `httpx` logs verbatim at `INFO` level.
 - **Fix:** Send the key in the `x-goog-api-key` HTTP header instead of a URL query parameter.

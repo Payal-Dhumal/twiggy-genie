@@ -287,6 +287,7 @@ async def run_genie_turn(
     confirm_button: bool = False,
     cancel_preview: bool = False,
     reply_lang_override: str | None = None,
+    suggestion_context: str | None = None,
 ) -> AsyncIterator[str]:
     """Run one turn of Genie and yield SSE-formatted event strings."""
     t_start = time.monotonic()
@@ -892,6 +893,7 @@ async def run_genie_turn(
         budget=conv.max_price if conv.max_price is not None else profile_budget,
         cart_summary=cart_data,
         memory_context=mem_context,
+        suggestion_context=suggestion_context,
         reply_lang=turn_lang,
         pending_preview_total=conv.pending_total if conv.pending_confirmation_id else None,
         payment_stage=conv.payment_stage if conv.pending_confirmation_id else None,
@@ -914,7 +916,10 @@ async def run_genie_turn(
     # 4. Hand-written tool-calling loop (max 8 tool calls)
     for _step in range(MAX_TOOL_CALLS + 1):
         t_llm = time.monotonic()
+        is_forced_text_step = _step == MAX_TOOL_CALLS
+        step_tools = [] if is_forced_text_step else openai_tools
         step_chunks: list[str] = []
+        emitted_live = False
         resp: LLMResponse | None = None
         last_exc: Exception | None = None
         for attempt in range(3):
@@ -923,15 +928,19 @@ async def run_genie_turn(
             try:
                 stream_fn = getattr(llm, "stream_complete", None)
                 if callable(stream_fn):
-                    async for item in stream_fn(llm_messages, openai_tools):
+                    async for item in stream_fn(llm_messages, step_tools):
                         if isinstance(item, str):
                             step_chunks.append(item)
+                            if is_forced_text_step:
+                                emitted_live = True
+                                streamed_any_text = True
+                                yield _sse("token", {"text": item})
                         else:
                             resp = item
                     if resp is None:
                         resp = LLMResponse(content="".join(step_chunks))
                 else:
-                    resp = await llm.complete(llm_messages, openai_tools)
+                    resp = await llm.complete(llm_messages, step_tools)
                 last_exc = None
                 break
             except Exception as exc:
@@ -941,7 +950,7 @@ async def run_genie_turn(
                     tok in msg_low for tok in ("timeout", "timed out", "429", "rate limit", "502", "503", "504", "connection")
                 )
                 # Only retry if no user-visible tokens were emitted and it's a transient error
-                if attempt < 2 and is_retryable:
+                if attempt < 2 and is_retryable and not emitted_live:
                     await asyncio.sleep(0.5 * (2 ** attempt))
                     continue
                 break
@@ -949,7 +958,9 @@ async def run_genie_turn(
             err_msg = f"LLM request failed: {last_exc}"
             yield _sse("error", {"code": "LLM_ERROR", "message": err_msg})
             yield _finish_assistant(
-                "Sorry, the AI service is temporarily busy or timed out. Please try again in a moment."
+                "".join(step_chunks)
+                if emitted_live
+                else "Sorry, the AI service is temporarily busy or timed out. Please try again in a moment."
             )
             return
         llm_total_ms += int((time.monotonic() - t_llm) * 1000)
@@ -958,8 +969,8 @@ async def run_genie_turn(
 
         if not resp.tool_calls:
             final_text = resp.content or "".join(step_chunks)
-            # Only emit streamed chunks for the FINAL non-tool step (never concatenate intermediate steps)
-            if step_chunks:
+            # Only emit buffered chunks for the FINAL non-tool step (never concatenate intermediate steps)
+            if step_chunks and not emitted_live:
                 streamed_any_text = True
                 for piece in step_chunks:
                     yield _sse("token", {"text": piece})
