@@ -4,14 +4,74 @@ Safe, allergen-aware AI food ordering across 6 Indian cities — built as a **Co
 
 ## Architecture
 
+### System & Deployment Architecture
+
 ```mermaid
 flowchart LR
-  UI["React Chat, Orders, Profile & Voice UI"] -->|"REST + SSE + WS"| G["Genie Agent (no commerce imports)"]
-  EXT["Cursor / MCP Inspector / Claude"] -->|"MCP + Bearer Token"| M["MCP Server (/mcp)"]
-  G -->|"MCP + Bearer Token"| M
-  M --> C["Commerce Service & Policy"]
-  R["Commerce REST API (/api/*)"] --> C
-  C --> DB[("PostgreSQL / SQLite")]
+  subgraph Client["Browser / Clients"]
+    UI["React Web UI (Chat, Cart, Orders, Profile)"]
+    VAD["VoiceStage (AudioWorklet + TEN VAD WASM)"]
+    EXT["External MCP Clients (Inspector, Cursor, Claude)"]
+  end
+
+  subgraph Render["Render Free Docker (twiggyfood-7ybp.onrender.com)"]
+    API["FastAPI (/api/*, /vad/*, /health, SPA)"]
+    VOICE["Voice WS (/api/voice/ws, welcome WAVs)"]
+    GENIE["Genie Agent (no commerce imports)"]
+    MCP["MCP Server (/mcp, 8 tools, Bearer auth)"]
+    COM["Commerce Service and Deterministic Policy"]
+  end
+
+  subgraph External["Database and External APIs"]
+    DB[("Neon PostgreSQL 17 / SQLite")]
+    LLM["OpenAI-compatible LLM API"]
+    SP["Cartesia / Sarvam STT and TTS"]
+    WX["Open-Meteo Weather (cached)"]
+  end
+
+  UI -->|"REST + SSE"| API
+  VAD -->|"WSS PCM16 / WAV"| VOICE
+  EXT -->|"Streamable HTTP + Bearer"| MCP
+  API --> COM
+  API --> GENIE
+  API -.->|"suggestions"| WX
+  VOICE --> GENIE
+  VOICE --> SP
+  GENIE -->|"ASGI /mcp + Bearer"| MCP
+  GENIE --> LLM
+  MCP --> COM
+  COM --> DB
+  GENIE --> DB
+```
+
+### Safe Ordering & Voice Turn Flow
+
+```mermaid
+sequenceDiagram
+  actor U as User
+  participant B as Browser (TEN VAD WASM)
+  participant V as Voice WS (/api/voice/ws)
+  participant G as Genie Agent
+  participant M as MCP Server (/mcp)
+  participant C as Commerce Policy and DB
+
+  U->>B: Speaks request ("Order the first one")
+  B->>V: Streams PCM16 audio (stops on close-speaker silence)
+  V->>V: Cartesia ink-2 STT (Sarvam/local fallback)
+  V->>G: Transcript
+  G->>M: add_to_cart (enforces diet, allergens, IST hours)
+  M->>C: Validate and persist cart
+  G->>M: preview_order (place_order forbidden for LLM)
+  M->>C: Issue 5-min single-use confirmation_id
+  G-->>V: Preview text + payment method question
+  V-->>B: Cartesia sonic-3.6 TTS audio (Sarvam/browser fallback)
+  U->>B: Confirms ("Yes, cash on delivery")
+  B->>V: PCM16 utterance
+  V->>G: Confirmation
+  G->>M: place_order (verifies owner, total, >Rs.2000 ack)
+  M->>C: Atomic order creation
+  G->>M: track_order
+  G-->>B: order_status event (auto-opens Track Order view)
 ```
 
 Key architectural boundary: `backend/app/genie/` **never** imports from `backend/app/commerce/` (enforced by `test_genie_never_imports_commerce`). Genie talks to Twiggy exclusively through `/mcp`.
@@ -21,8 +81,9 @@ Key architectural boundary: `backend/app/genie/` **never** imports from `backend
 - **Backend:** FastAPI, SQLAlchemy 2, Pydantic 2, Argon2 (`argon2-cffi`), Uvicorn, official Python `mcp` SDK v2
 - **Database:** SQLite (local dev/tests) / PostgreSQL via `psycopg` (production)
 - **Agent:** Hand-written tool-calling loop over any OpenAI-compatible endpoint (`openai` SDK)
-- **Frontend:** React 18, TypeScript, Vite, Tailwind CSS, Lucide icons
-- **Voice (optional):** Sarvam AI / Groq / `faster-whisper` (STT), Sarvam / Cartesia / `mesm-tts` / Piper / browser Web Speech (TTS)
+- **Frontend:** React 18, TypeScript, Vite, Tailwind CSS, Lucide icons, `qrcode` (UPI QR)
+- **Voice & VAD:** Client-side `AudioWorklet` + official TEN VAD (WASM), Cartesia `ink-2` / Sarvam / Groq / `faster-whisper` (STT), Cartesia `sonic-3.6` / Sarvam / `mesm-tts` / Piper / browser Web Speech (TTS), prerecorded welcome clips
+- **Hosting:** Render Free (Docker Web Service, Singapore) + Neon Free (Serverless PostgreSQL 17, `aws-ap-southeast-1`)
 - **Dataset:** 120 restaurants, 3,000 dishes, 6 cities (`Bengaluru`, `Chennai`, `Delhi`, `Hyderabad`, `Mumbai`, `Pune`), 40 sample intents
 
 ## URLs
