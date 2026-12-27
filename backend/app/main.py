@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import mimetypes
 from pathlib import Path
+
+mimetypes.add_type("application/wasm", ".wasm")
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -58,6 +61,19 @@ def create_app() -> FastAPI:
     def health():
         return {"status": "ok"}
 
+    @app.get("/favicon.ico", include_in_schema=False)
+    def favicon():
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+            '<rect width="64" height="64" rx="16" fill="#0f172a"/>'
+            '<text x="32" y="42" text-anchor="middle" font-family="system-ui,sans-serif" '
+            'font-size="30" font-weight="700" fill="#ffffff">t<tspan fill="#ea580c">.</tspan></text>'
+            "</svg>"
+        )
+        from fastapi.responses import Response
+
+        return Response(content=svg, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
+
     @app.get("/api/suggestions")
     def suggestions_endpoint(city: str = "Bengaluru"):
         from backend.app.suggestions.context import build_suggestions, fetch_weather_cached
@@ -75,6 +91,11 @@ def create_app() -> FastAPI:
     assets_dir = WEB_DIST_DIR / "assets"
     if assets_dir.exists():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    # Serve TEN VAD WebAssembly assets when present
+    vad_dir = WEB_DIST_DIR / "vad"
+    if vad_dir.exists():
+        app.mount("/vad", StaticFiles(directory=str(vad_dir)), name="vad")
 
     # Serve SPA root & known client-side pages (avoiding catch-all that would swallow GET /mcp)
     def _serve_index():

@@ -30,8 +30,8 @@ def create_user(
     if existing is not None:
         raise errors.CommerceError(errors.VALIDATION_ERROR, "Email is already registered.", status_code=409)
 
-    norm_city = policy.normalize_city(city)
     try:
+        norm_city = policy.validate_city(city)
         norm_diet = policy.normalize_diet(diet)
     except ValueError as exc:
         raise errors.CommerceError(errors.VALIDATION_ERROR, str(exc), status_code=400) from exc
@@ -149,8 +149,8 @@ def create_eval_user_and_token(
     city: str,
     budget: int | None = None,
 ) -> tuple[User, str]:
-    norm_city = policy.normalize_city(city)
     try:
+        norm_city = policy.validate_city(city)
         norm_diet = policy.normalize_diet(diet)
     except ValueError as exc:
         raise errors.CommerceError(errors.VALIDATION_ERROR, str(exc), status_code=400) from exc

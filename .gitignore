@@ -11,8 +11,11 @@ __pycache__/
 !.env.example
 *.log
 *.wav
+!backend/app/voice/welcome/*.wav
 gemini_tts_key.txt
 github_token.txt
+render_api_key.txt
+neon_api_key.txt
 node_modules/
 web/dist/
 .pytest_cache/
@@ -22,5 +25,6 @@ htmlcov/
 dist/
 build/
 models/
+data/user_memory/
 .DS_Store
 Thumbs.db

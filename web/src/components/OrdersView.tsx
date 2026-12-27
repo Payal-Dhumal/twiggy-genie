@@ -4,10 +4,18 @@ import { api, subscribeOrdersStream } from "../api";
 import type { Order } from "../types";
 import { OrderTracker } from "./OrderTracker";
 
-export function OrdersView() {
+export function OrdersView({ highlightOrderId }: { highlightOrderId?: string | null } = {}) {
   const [orders, setOrders] = useState<Order[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [activeHighlight, setActiveHighlight] = useState<string | null>(highlightOrderId ?? null);
+
+  useEffect(() => {
+    if (!highlightOrderId) return;
+    setActiveHighlight(highlightOrderId);
+    const t = setTimeout(() => setActiveHighlight((cur) => (cur === highlightOrderId ? null : cur)), 4000);
+    return () => clearTimeout(t);
+  }, [highlightOrderId]);
 
   const load = () => {
     setError(null);
@@ -47,13 +55,13 @@ export function OrdersView() {
       <div className="max-w-3xl mx-auto p-4 sm:p-6 space-y-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <ClipboardList className="w-5 h-5 text-[#c2410c]" />
-            <h2 className="text-lg font-semibold text-slate-900">Your Orders</h2>
+            <ClipboardList className="w-5 h-5 text-[#c2410c] dark:text-violet-400" />
+            <h2 className="text-lg font-semibold text-slate-900 dark:text-white">Your Orders</h2>
           </div>
           <button
             type="button"
             onClick={load}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-600 hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium text-slate-600 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             Refresh
@@ -61,19 +69,28 @@ export function OrdersView() {
         </div>
 
         {error && (
-          <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs">{error}</div>
+          <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 dark:bg-red-950/50 dark:border-red-900 dark:text-red-300 text-xs">{error}</div>
         )}
 
         {loading ? (
-          <p className="text-sm text-slate-500">Loading order history...</p>
+          <p className="text-sm text-slate-500 dark:text-slate-400">Loading order history...</p>
         ) : orders.length === 0 ? (
-          <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-sm text-slate-500">
-            No orders yet. Place your first order from the Chat tab.
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-8 text-center text-sm text-slate-400 dark:text-slate-500">
+            No orders yet.
           </div>
         ) : (
           <div className="space-y-3">
             {orders.map((order) => (
-              <OrderTracker key={order.order_id} order={order} onCancel={handleCancel} />
+              <div
+                key={order.order_id}
+                className={
+                  activeHighlight === order.order_id
+                    ? "rounded-2xl ring-2 ring-emerald-400 transition"
+                    : ""
+                }
+              >
+                <OrderTracker order={order} onCancel={handleCancel} />
+              </div>
             ))}
           </div>
         )}

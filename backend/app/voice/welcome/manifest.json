@@ -1,0 +1,17 @@
+[
+  {
+    "file": "en_1.wav",
+    "text": "Hi! I'm Genie. What would you like to eat today?",
+    "lang": "en"
+  },
+  {
+    "file": "en_2.wav",
+    "text": "Hey there! I'm Genie, your Twiggy assistant. What are you craving?",
+    "lang": "en"
+  },
+  {
+    "file": "en_3.wav",
+    "text": "Welcome back! I'm Genie. Tell me what you'd like to order today.",
+    "lang": "en"
+  }
+]

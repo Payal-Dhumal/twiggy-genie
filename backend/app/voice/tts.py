@@ -24,8 +24,6 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
 from backend.app.config import ROOT_DIR
 from backend.app.voice.lang_detect import LangDetection, detect_language
 
@@ -115,7 +113,9 @@ def get_mesm_tts() -> Any | None:
             return None
 
 
-def _float32_to_wav_bytes(audio: np.ndarray, sample_rate: int = MESM_SAMPLE_RATE) -> bytes:
+def _float32_to_wav_bytes(audio: Any, sample_rate: int = MESM_SAMPLE_RATE) -> bytes:
+    import numpy as np
+
     pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).round().astype("<i2")
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -164,10 +164,17 @@ def clean_text_for_speech(text: str) -> str:
     cleaned = re.sub(r"^\s*(?:\d+\.|[-*•])\s+", "", cleaned, flags=re.M)
     cleaned = re.sub(r"\(\s*(?:dish|restaurant|id)?\s*[RD]\d{3,4}\s*\)", "", cleaned, flags=re.I)
     cleaned = re.sub(r"\b[RD]\d{3,4}\b", "", cleaned)
-    cleaned = re.sub(r"₹\s*(\d+(?:,\d+)*(?:\.\d+)?)", r"\1 rupees", cleaned)
-    cleaned = cleaned.replace("₹", " rupees ")
-    cleaned = re.sub(r"\bmins?\b", "minutes", cleaned, flags=re.I)
+    has_devanagari = bool(re.search(r"[\u0900-\u097F]", cleaned))
+    if has_devanagari:
+        cleaned = re.sub(r"₹\s*(\d+(?:,\d+)*(?:\.\d+)?)", r"\1 रुपये", cleaned)
+        cleaned = cleaned.replace("₹", " रुपये ")
+        cleaned = re.sub(r"\bmins?\b", "मिनट", cleaned, flags=re.I)
+    else:
+        cleaned = re.sub(r"₹\s*(\d+(?:,\d+)*(?:\.\d+)?)", r"\1 rupees", cleaned)
+        cleaned = cleaned.replace("₹", " rupees ")
+        cleaned = re.sub(r"\bmins?\b", "minutes", cleaned, flags=re.I)
     cleaned = cleaned.replace("_", " ")
+    cleaned = cleaned.replace("×", " ")
     cleaned = _EMOJI_RE.sub(" ", cleaned)
     cleaned = re.sub(r"[*_`#]+", "", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
@@ -258,7 +265,7 @@ _sarvam_tts_key: str = ""
 
 def sarvam_tts_available() -> bool:
     provider = os.getenv("TTS_PROVIDER", "").strip().lower()
-    if provider and provider != "sarvam":
+    if provider and provider not in ("sarvam", "cartesia"):
         return False
     if not os.getenv("SARVAM_API_KEY", "").strip():
         return False
@@ -320,7 +327,79 @@ def synthesize_sarvam_wav(text: str, *, language_code: str = "en-IN") -> bytes |
     return base64.b64decode(audios[0])
 
 
+TTS_ERROR_MESSAGE = "There is an error in the TTS model. Please switch to chat mode."
+
+_WELCOME_DIR = Path(__file__).resolve().parent / "welcome"
+_welcome_lock = threading.Lock()
+_welcome_cache: list[tuple[str, bytes]] | None = None
+_welcome_idx = 0
+
+
+def get_welcome_clip() -> tuple[str, bytes] | None:
+    """Return a prerecorded `(text, wav_bytes)` welcome greeting without calling TTS."""
+    global _welcome_cache, _welcome_idx
+    import json
+
+    with _welcome_lock:
+        if _welcome_cache is None:
+            clips: list[tuple[str, bytes]] = []
+            manifest_path = _WELCOME_DIR / "manifest.json"
+            if manifest_path.exists():
+                try:
+                    entries = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    for entry in entries:
+                        fname = str(entry.get("file") or "")
+                        text = str(entry.get("text") or "").strip()
+                        wav_path = _WELCOME_DIR / fname
+                        if fname and text and wav_path.exists():
+                            data = wav_path.read_bytes()
+                            if data:
+                                clips.append((text, data))
+                except Exception as exc:
+                    logger.warning("Failed to load welcome clips manifest: %s", exc)
+            _welcome_cache = clips
+        if not _welcome_cache:
+            return None
+        idx = _welcome_idx % len(_welcome_cache)
+        _welcome_idx = idx + 1
+        return _welcome_cache[idx]
+
+
+_FILLERS_DIR = Path(__file__).resolve().parent / "fillers"
+_filler_lock = threading.Lock()
+_filler_cache: dict[str, list[bytes]] = {}
+_filler_idx: dict[str, int] = {"en": 0, "hi": 0}
+
+
+def get_filler_wav(lang: str = "en") -> bytes | None:
+    """Return a prerecorded Cartesia filler WAV clip matching the turn language."""
+    bucket = "hi" if (lang or "").lower().startswith("hi") or lang == "hinglish" else "en"
+    with _filler_lock:
+        if bucket not in _filler_cache:
+            clips: list[bytes] = []
+            if _FILLERS_DIR.exists():
+                for wav_path in sorted(_FILLERS_DIR.glob(f"{bucket}_*.wav")):
+                    try:
+                        data = wav_path.read_bytes()
+                        if data:
+                            clips.append(data)
+                    except OSError:
+                        pass
+            _filler_cache[bucket] = clips
+        clips = _filler_cache[bucket]
+        if not clips and bucket != "en":
+            return get_filler_wav("en")
+        if not clips:
+            return None
+        idx = _filler_idx.get(bucket, 0) % len(clips)
+        _filler_idx[bucket] = idx + 1
+        return clips[idx]
+
+
 def cartesia_tts_available() -> bool:
+    provider = os.getenv("TTS_PROVIDER", "").strip().lower()
+    if provider and provider not in ("cartesia", "sarvam"):
+        return False
     return bool(os.getenv("CARTESIA_API_KEY", "").strip())
 
 
@@ -377,10 +456,13 @@ def synthesize_cartesia_wav(text: str, *, language_code: str = "en") -> bytes | 
 
 
 def preferred_tts_engine() -> str:
-    if sarvam_tts_available():
+    provider = os.getenv("TTS_PROVIDER", "").strip().lower()
+    if provider == "sarvam" and sarvam_tts_available():
         return "sarvam"
     if cartesia_tts_available():
         return "cartesia"
+    if sarvam_tts_available():
+        return "sarvam"
     if mesm_tts_available():
         return "mesm-tts"
     if piper_available():
@@ -470,17 +552,94 @@ async def synthesize_with_fallback_async(text: str) -> tuple[bytes | None, str, 
         _inflight.pop(mkey, None)
 
 
+async def _synthesize_cloud_tts_async(
+    spoken: str,
+    lang_code: str,
+    det: LangDetection,
+) -> tuple[bytes | None, str, bool]:
+    """Try cloud TTS strictly in priority order: Cartesia PRIMARY -> Sarvam FALLBACK.
+
+    Respects explicit `TTS_PROVIDER=sarvam` when configured (Sarvam primary -> Cartesia fallback).
+    """
+    provider = os.getenv("TTS_PROVIDER", "").strip().lower()
+    c_lang = "hi" if lang_code == "hi-IN" else "en"
+
+    async def _try_cartesia() -> tuple[bytes | None, str, bool] | None:
+        if not cartesia_tts_available():
+            return None
+        ckey = _cartesia_cache_key(spoken, c_lang)
+        ccached = _cache_get(ckey)
+        if ccached is not None:
+            logger.info("TTS cache HIT (cartesia, bytes=%d)", len(ccached[0]))
+            return ccached[0], ccached[1], True
+        try:
+            wav = await asyncio.to_thread(synthesize_cartesia_wav, spoken, language_code=c_lang)
+            if wav:
+                _cache_put(ckey, (wav, "cartesia"))
+                return wav, "cartesia", False
+            logger.warning("Cartesia TTS returned empty audio")
+        except Exception as exc:
+            logger.warning("Cartesia TTS failed: %s", exc)
+        return None
+
+    async def _try_sarvam() -> tuple[bytes | None, str, bool] | None:
+        if not sarvam_tts_available():
+            return None
+        skey = _sarvam_cache_key(spoken, lang_code)
+        cached = _cache_get(skey)
+        if cached is not None:
+            logger.info("TTS cache HIT (sarvam, bytes=%d)", len(cached[0]))
+            return cached[0], cached[1], True
+        try:
+            wav = await asyncio.to_thread(synthesize_sarvam_wav, spoken, language_code=lang_code)
+            if wav:
+                _cache_put(skey, (wav, "sarvam"))
+                return wav, "sarvam", False
+            logger.warning("Sarvam TTS returned empty audio")
+        except Exception as exc:
+            logger.warning("Sarvam TTS failed: %s", exc)
+        return None
+
+    order = (_try_sarvam, _try_cartesia) if provider == "sarvam" else (_try_cartesia, _try_sarvam)
+    for attempt in order:
+        res = await attempt()
+        if res is not None:
+            return res
+    return None, "error", False
+
+
+async def synthesize_voice_tts_async(
+    text: str,
+    *,
+    force_lang: str | None = None,
+) -> tuple[bytes | None, str, bool, LangDetection]:
+    """Strict voice-mode TTS: Cartesia PRIMARY -> Sarvam FALLBACK.
+
+    Never falls back to robotic browser/local TTS; returns engine="error" if both fail
+    so the UI can cleanly instruct the user to switch to chat mode.
+    """
+    spoken = clean_text_for_speech(text)
+    det = detect_language(spoken)
+    if not spoken:
+        return None, "error", False, det
+
+    if force_lang and force_lang.lower().startswith("en"):
+        lang_code = "en-IN"
+    elif force_lang and force_lang.lower().startswith("hi"):
+        lang_code = "hi-IN"
+    else:
+        lang_code = "hi-IN" if det.lang in ("hi", "hi-latn", "hinglish") else "en-IN"
+
+    wav, engine, cache_hit = await _synthesize_cloud_tts_async(spoken, lang_code, det)
+    return wav, engine, cache_hit, det
+
+
 async def synthesize_routed_async(
     text: str,
     *,
     force_lang: str | None = None,
 ) -> tuple[bytes | None, str, bool, LangDetection]:
-    """Primary: Sarvam Bulbul v4 Flash (Hindi, English & Hinglish).
-
-    When `force_lang` is `"en"` / `"en-IN"` (e.g., user spoke English), Sarvam is
-    always called with `language_code="en-IN"` so prices, totals, and times are
-    spoken in English even when Indian dish names appear.
-    """
+    """Primary: Cartesia Sonic-3.6 -> Secondary: Sarvam Bulbul v4 Flash -> local/browser fallback."""
     spoken = clean_text_for_speech(text)
     det = detect_language(spoken)
     if not spoken:
@@ -493,38 +652,11 @@ async def synthesize_routed_async(
     else:
         lang_code = "hi-IN" if det.lang in ("hi", "hi-latn", "hinglish") else "en-IN"
 
-    # 1. Primary: Sarvam Bulbul v4 Flash
-    if sarvam_tts_available():
-        skey = _sarvam_cache_key(spoken, lang_code)
-        cached = _cache_get(skey)
-        if cached is not None:
-            logger.info("TTS cache HIT (sarvam, bytes=%d)", len(cached[0]))
-            return cached[0], cached[1], True, det
-        try:
-            wav = await asyncio.to_thread(synthesize_sarvam_wav, spoken, language_code=lang_code)
-            if wav:
-                _cache_put(skey, (wav, "sarvam"))
-                return wav, "sarvam", False, det
-        except Exception as exc:
-            logger.warning("Sarvam TTS failed, falling back to Cartesia: %s", exc)
+    wav, engine, cache_hit = await _synthesize_cloud_tts_async(spoken, lang_code, det)
+    if wav:
+        return wav, engine, cache_hit, det
 
-    # 2. Secondary fallback: Cartesia Sonic
-    if cartesia_tts_available():
-        c_lang = "hi" if lang_code == "hi-IN" else "en"
-        ckey = _cartesia_cache_key(spoken, c_lang)
-        ccached = _cache_get(ckey)
-        if ccached is not None:
-            logger.info("TTS cache HIT (cartesia, bytes=%d)", len(ccached[0]))
-            return ccached[0], ccached[1], True, det
-        try:
-            wav = await asyncio.to_thread(synthesize_cartesia_wav, spoken, language_code=c_lang)
-            if wav:
-                _cache_put(ckey, (wav, "cartesia"))
-                return wav, "cartesia", False, det
-        except Exception as exc:
-            logger.warning("Cartesia TTS failed, falling back: %s", exc)
-
-    # 3. Local / Browser fallback
+    # Local / Browser fallback (used only outside strict voice-mode error contract)
     if not det.use_english_local_tts:
         logger.info("TTS fallback to browser (%s, lang=%s, conf=%.2f)", det.tts_locale, det.lang, det.confidence)
         return None, "browser", False, det

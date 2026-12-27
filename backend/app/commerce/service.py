@@ -179,7 +179,10 @@ def update_profile(db: Session, user: User, payload: ProfileUpdateInput) -> Prof
     if payload.address is not None:
         profile.address = policy.sanitize_name(payload.address, 500)
     if payload.city is not None:
-        city = policy.normalize_city(payload.city)
+        try:
+            city = policy.validate_city(payload.city)
+        except ValueError as exc:
+            raise errors.CommerceError(errors.VALIDATION_ERROR, str(exc), status_code=400) from exc
         profile.city = city
         if payload.lat is None or payload.lng is None:
             lat, lng = get_city_centroid(db, city)
@@ -210,6 +213,7 @@ def search_restaurants(db: Session, user: User, params: SearchRestaurantsInput) 
         profile,
         cart,
         extra_allergens=params.exclude_allergens,
+        extra_diet="jain" if params.jain_only else None,
         veg_only=params.veg_only,
     )
     city = policy.normalize_city(profile.city)
@@ -244,6 +248,8 @@ def search_restaurants(db: Session, user: User, params: SearchRestaurantsInput) 
     for rest in restaurants:
         rest_name_clean = policy.sanitize_name(rest.name, 120)
         rest_open = is_open_at(rest.open_hours, rest.is_open, current_dt)
+        if params.open_only and not rest_open:
+            continue
         rest_text_match = bool(effective_query_tokens) and (
             query_text in rest_name_clean.lower()
             or query_text in rest.cuisine.lower()

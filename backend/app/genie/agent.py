@@ -13,14 +13,19 @@ import time
 from collections.abc import AsyncIterator
 from typing import Any
 
+from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
 from backend.app.clock import now_utc
 from backend.app.genie.constraints import (
     detect_payment_method,
     extract_constraints,
+    is_add_new_card_intent,
     is_clear_no,
     is_clear_yes,
+    is_confirm_card_intent,
+    is_end_conversation_intent,
+    is_payment_done_intent,
     is_place_order_intent,
     merge_allergens,
     redact_payment_numbers,
@@ -34,13 +39,25 @@ from backend.app.genie.memory import (
     update_memory_from_message,
     update_short_term_summary,
 )
-from backend.app.genie.models import GenieConversation, GenieMessage
+from backend.app.genie.models import GenieConversation, GenieMessage, SavedCard
 from backend.app.genie.prompts import build_system_prompt
 from backend.app.voice.lang_detect import detect_language
 
 MAX_TOOL_CALLS = 8
 _HAS_DISCOVERY_OR_ADD_RE = re.compile(
     r"\b(add|put|include|get me|i want|find|search|show|suggest|recommend|make it|change|remove|delete|replace)\b",
+    re.I,
+)
+_HAS_MODIFICATION_RE = re.compile(
+    r"\b(but|change|make it|remove|delete|replace|add|also|instead|extra|less|more|swap|cancel)\b",
+    re.I,
+)
+_PAYMENT_QUESTION_RE = re.compile(
+    r"(?:\?|\b(?:can i|could i|do you|does it|is |are |will |would |how |what |which |available|accept|support|work(?:ing)?)\b)",
+    re.I,
+)
+_ORDER_ITEM_REF_RE = re.compile(
+    r"\b(first|second|third|fourth|1st|2nd|3rd|4th|number\s*[1-6]|last one|that one|this one|this dish|that dish)\b",
     re.I,
 )
 FORBIDDEN_LLM_TOOLS: set[str] = {"place_order"}
@@ -56,12 +73,16 @@ PRESENT_OPTIONS_SCHEMA: dict[str, Any] = {
         "name": "present_options",
         "description": (
             "Display 1 to 6 dishes from earlier tool results as interactive food cards and end the turn. "
-            "Write a short one-sentence intro with NO dish names or prices."
+            "Write a natural spoken intro that reads out the presented options (dish name, restaurant, and price) "
+            "concisely in the user's turn language."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "intro": {"type": "string", "description": "One short intro sentence with no dish names or prices."},
+                "intro": {
+                    "type": "string",
+                    "description": "Natural spoken summary listing each presented dish name, restaurant, and price.",
+                },
                 "dish_ids": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -70,6 +91,28 @@ PRESENT_OPTIONS_SCHEMA: dict[str, Any] = {
                 },
             },
             "required": ["intro", "dish_ids"],
+        },
+    },
+}
+
+SELECT_PAYMENT_METHOD_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "select_payment_method",
+        "description": (
+            "Trigger the payment UI for the pending order preview when the user chooses Cash on Delivery ('cod'), "
+            "UPI ('upi'), Card ('card'), or wants to add a new card ('add_new_card')."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "method": {
+                    "type": "string",
+                    "enum": ["cod", "upi", "card", "add_new_card"],
+                    "description": "Payment method selected by the user.",
+                },
+            },
+            "required": ["method"],
         },
     },
 }
@@ -176,6 +219,7 @@ def _mcp_tools_to_openai_schema(mcp_tools: list[dict[str, Any]]) -> list[dict[st
             }
         )
     schemas.append(PRESENT_OPTIONS_SCHEMA)
+    schemas.append(SELECT_PAYMENT_METHOD_SCHEMA)
     return schemas
 
 
@@ -242,6 +286,8 @@ async def run_genie_turn(
     profile_budget: int | None = None,
     confirm_button: bool = False,
     cancel_preview: bool = False,
+    reply_lang_override: str | None = None,
+    suggestion_context: str | None = None,
 ) -> AsyncIterator[str]:
     """Run one turn of Genie and yield SSE-formatted event strings."""
     t_start = time.monotonic()
@@ -272,7 +318,7 @@ async def run_genie_turn(
     llm_total_ms = 0
     tool_total_ms = 0
 
-    def _finish_assistant(reply_text: str) -> str:
+    def _finish_assistant(reply_text: str, *, end_call: bool = False) -> str:
         latency_ms = int((time.monotonic() - t_start) * 1000)
         cost_usd = estimate_cost_usd(total_input_tokens, total_output_tokens)
         meta: dict[str, Any] = {
@@ -287,6 +333,8 @@ async def run_genie_turn(
         }
         if emitted_cards:
             meta["cards"] = emitted_cards
+        if end_call:
+            meta["end_call"] = True
         asst_msg = GenieMessage(
             conversation_id=conv.id,
             role="assistant",
@@ -301,7 +349,7 @@ async def run_genie_turn(
         return _sse("done", meta)
 
     # 1. Deterministic constraint extraction (monotonically tighten)
-    turn_lang = detect_language(message).lang
+    turn_lang = reply_lang_override or detect_language(message).lang
     is_hindi_turn = turn_lang in ("hi", "hi-latn", "hinglish")
     extracted = extract_constraints(message)
     if extracted.allergens:
@@ -333,6 +381,43 @@ async def run_genie_turn(
         conv.payment_summary = None
         db.commit()
 
+    def _list_user_saved_cards() -> list[dict[str, Any]]:
+        rows = (
+            db.execute(select(SavedCard).where(SavedCard.user_id == user_id).order_by(desc(SavedCard.created_at)))
+            .scalars()
+            .all()
+        )
+        return [
+            {
+                "id": c.id,
+                "nickname": c.nickname,
+                "cardholder_name": c.cardholder_name,
+                "brand": c.brand,
+                "last4": c.last4,
+                "exp_month": c.exp_month,
+                "exp_year": c.exp_year,
+            }
+            for c in rows
+        ]
+
+    def _format_order_items_summary(items: list[dict[str, Any]]) -> str:
+        parts: list[str] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            qty = it.get("quantity", 1)
+            name = str(it.get("name") or it.get("dish_name") or "").strip()
+            if name:
+                parts.append(f"{qty} {name}")
+        if not parts:
+            return "your meal"
+        if len(parts) == 1:
+            return parts[0]
+        if len(parts) == 2:
+            return f"{parts[0]} and {parts[1]}" if not is_hindi_turn else f"{parts[0]} और {parts[1]}"
+        joiner = ", and " if not is_hindi_turn else ", और "
+        return ", ".join(parts[:-1]) + joiner + parts[-1]
+
     async def _place_pending_order(payment_note: str | None = None) -> AsyncIterator[str]:
         nonlocal tool_call_count
         conf_id = conv.pending_confirmation_id
@@ -344,10 +429,16 @@ async def run_genie_turn(
         if conv.pending_needs_high_value_ack and not conv.pending_high_value_confirmed_once:
             conv.pending_high_value_confirmed_once = True
             db.commit()
-            reply = (
-                f"This is a high-value order of ₹{pending_total} (above ₹2,000). "
-                f"Please reply 'yes' or click Confirm once more to place your order for ₹{pending_total}."
-            )
+            if is_hindi_turn:
+                reply = (
+                    f"यह ₹{pending_total} का बड़ा ऑर्डर है (₹2,000 से अधिक)। "
+                    f"ऑर्डर कन्फर्म करने के लिए कृपया एक बार फिर 'हाँ' बोलें या Confirm बटन दबाएं।"
+                )
+            else:
+                reply = (
+                    f"This is a high-value order of ₹{pending_total} (above ₹2,000). "
+                    f"Please reply 'yes' or click Confirm once more to place your order for ₹{pending_total}."
+                )
             yield _sse("token", {"text": reply})
             yield _finish_assistant(reply)
             return
@@ -368,12 +459,8 @@ async def run_genie_turn(
 
         if res["ok"]:
             order_data = res["data"]
-            pay_suffix = f" Payment: {pay_label}." if pay_label else ""
-            reply = (
-                f"Order placed! #{order_data['order_id'][:8]} from {order_data['restaurant_name']} "
-                f"for ₹{order_data['total']}.{pay_suffix} Estimated delivery: {order_data['eta_minutes']} mins."
-            )
             yield _sse("preview", {})
+            yield _sse("payment_ui", {})
             track_res, cart_res = await asyncio.gather(
                 mcp_client.call_tool("track_order", {"order_id": order_data["order_id"]}),
                 mcp_client.call_tool("view_cart", {}),
@@ -386,6 +473,30 @@ async def run_genie_turn(
                 payment_method=pay_method,
                 payment_summary=pay_label,
             )
+            items_summary = _format_order_items_summary(full_order.get("items") or order_data.get("items") or [])
+            short_ref = str(order_data["order_id"])[:8]
+            rest_name = order_data["restaurant_name"]
+            total = order_data["total"]
+            eta = order_data["eta_minutes"]
+            if turn_lang == "hi":
+                pay_hi = {"cod": "कैश ऑन डिलीवरी", "upi": "यूपीआई", "card": "कार्ड"}.get(pay_method or "", pay_label or "")
+                pay_part = f" पेमेंट तरीका: {pay_hi}।" if pay_hi else ""
+                reply = (
+                    f"आपका ऑर्डर लग गया है! {rest_name} से {items_summary} ₹{total} में कन्फर्म हो गया है।"
+                    f"{pay_part} आपका खाना लगभग {eta} मिनट में पहुँच जाएगा। ऑर्डर रेफरेंस {short_ref} है।"
+                )
+            elif turn_lang in ("hi-latn", "hinglish"):
+                pay_part = f" Payment: {pay_label}." if pay_label else ""
+                reply = (
+                    f"Order placed! {rest_name} se aapka {items_summary} ₹{total} mein confirm ho gaya hai."
+                    f"{pay_part} Lagbhag {eta} minute mein deliver ho jayega. Order reference {short_ref} hai."
+                )
+            else:
+                pay_part = f", paid by {pay_label}" if pay_label else ""
+                reply = (
+                    f"Order placed! Your order of {items_summary} from {rest_name} is confirmed for ₹{total}{pay_part}. "
+                    f"It should arrive in about {eta} minutes. Your order reference is {short_ref}."
+                )
             yield _sse("order_status", full_order)
             if cart_res["ok"]:
                 yield _sse("cart", cart_res["data"])
@@ -396,6 +507,7 @@ async def run_genie_turn(
             msg = err.get("message", "Could not place order.")
             reply = f"I couldn't place your order: {msg}"
             yield _sse("preview", {})
+            yield _sse("payment_ui", {})
             yield _sse("error", {"code": err.get("code", "ORDER_ERROR"), "message": msg})
             yield _sse("token", {"text": reply})
             yield _finish_assistant(reply)
@@ -403,35 +515,227 @@ async def run_genie_turn(
     # Handle explicit cancel preview
     if cancel_preview or (conv.pending_confirmation_id and is_clear_no(message)):
         _clear_pending()
-        reply = "Okay, I cancelled that order preview. Your cart is still saved if you'd like to make changes."
+        reply = (
+            "ठीक है, मैंने ऑर्डर प्रीव्यू रद्द कर दिया है। आपका कार्ट अभी भी सेव है।"
+            if turn_lang == "hi"
+            else "Okay, I cancelled that order preview. Your cart is still saved if you'd like to make changes."
+        )
         yield _sse("preview", {})
+        yield _sse("payment_ui", {})
         yield _sse("token", {"text": reply})
         yield _finish_assistant(reply)
         return
 
+    # 1b. Auto-end conversation when caller says thank you / goodbye / wants to hang up
+    if is_end_conversation_intent(message) and not confirm_button:
+        if turn_lang == "hi":
+            reply = "आपका स्वागत है! खाने का आनंद लीजिए। फिर मिलेंगे, नमस्ते!"
+        elif turn_lang in ("hi-latn", "hinglish"):
+            reply = "Aapka swagat hai! Khane ka mazaa lijiye, phir milenge. Bye!"
+        else:
+            reply = "You're welcome! Enjoy your meal, and feel free to reach out anytime. Goodbye!"
+        yield _sse("token", {"text": reply})
+        yield _finish_assistant(reply, end_call=True)
+        return
+
     # 2a. If a preview from an EARLIER turn is pending:
-    #     - Confirm button or unambiguous yes places the order.
-    #     - If waiting for payment method, choosing COD/UPI/Card confirms and places it directly
-    #       (still keeping preview & place in separate turns — no card/UPI numbers collected).
+    #     - Confirm button or unambiguous yes places the order (or confirms awaiting card / UPI).
+    #     - UPI opens the QR payment panel and waits for payment completion ("done"/"paid"/button).
+    #     - Card checks saved cards: reads existing card name and asks to use it, OR shows Add Card form
+    #       with the security message when no saved card exists / user asks to add a new card.
+    #     - COD confirms & places the order directly.
     if conv.pending_confirmation_id and (confirm_button or is_clear_yes(message)):
         async for ev in _place_pending_order():
             yield ev
         return
 
-    if conv.pending_confirmation_id and conv.payment_stage == "awaiting_method":
-        chosen_method = detect_payment_method(message)
-        if chosen_method:
-            payment_labels = {
-                "cod": "Cash on Delivery",
-                "upi": "UPI",
-                "card": "Card",
-            }
-            chosen_label = payment_labels.get(chosen_method, "Cash on Delivery")
-            conv.payment_method = chosen_method
-            conv.payment_summary = chosen_label
+    if conv.pending_confirmation_id and conv.payment_stage == "awaiting_upi" and (
+        confirm_button or is_clear_yes(message) or is_payment_done_intent(message)
+    ):
+        async for ev in _place_pending_order(conv.payment_summary or "UPI"):
+            yield ev
+        return
+
+    if conv.pending_confirmation_id and conv.payment_stage == "awaiting_card_confirm":
+        if is_add_new_card_intent(message):
+            # Fall through to add_new_card handler below
+            pass
+        elif confirm_button or is_clear_yes(message) or is_confirm_card_intent(message):
+            # If user explicitly mentioned one of their saved cards by nickname/brand/last4, honor it
+            saved_cards = _list_user_saved_cards()
+            msg_l = message.lower()
+            matched_card = next(
+                (
+                    c
+                    for c in saved_cards
+                    if c["nickname"].lower() in msg_l or c["last4"] in msg_l
+                ),
+                None,
+            )
+            pay_summary = (
+                f"{matched_card['nickname']} (•••• {matched_card['last4']})"
+                if matched_card
+                else (conv.payment_summary or "Card")
+            )
+            async for ev in _place_pending_order(pay_summary):
+                yield ev
+            return
+
+    async def _handle_payment_selection(chosen_method: str, user_text: str) -> AsyncIterator[str]:
+        if not conv.pending_confirmation_id:
+            return
+        pending_total = conv.pending_total or 0
+        if chosen_method == "cod":
+            conv.payment_method = "cod"
+            conv.payment_summary = "Cash on Delivery"
             conv.payment_stage = None
             db.commit()
-            async for ev in _place_pending_order(chosen_label):
+            async for ev in _place_pending_order("Cash on Delivery"):
+                yield ev
+            return
+
+        if chosen_method == "upi":
+            # Prevent re-emitting QR loop when user already saw QR and confirms payment
+            if conv.payment_stage == "awaiting_upi" and is_payment_done_intent(user_text):
+                async for ev in _place_pending_order(conv.payment_summary or "UPI"):
+                    yield ev
+                return
+            conv.payment_method = "upi"
+            conv.payment_summary = "UPI"
+            conv.payment_stage = "awaiting_upi"
+            db.commit()
+            yield _sse(
+                "payment_ui",
+                {
+                    "mode": "upi_qr",
+                    "amount": pending_total,
+                    "upi_id": "twiggyfoods@icici",
+                    "merchant_name": "Twiggy Foods",
+                    "reference": (conv.pending_confirmation_id or "")[:8],
+                    "confirmation_id": conv.pending_confirmation_id,
+                },
+            )
+            if turn_lang == "hi":
+                reply = (
+                    f"मैंने स्क्रीन पर ₹{pending_total} का यूपीआई क्यूआर कोड जनरेट कर दिया है। "
+                    "कृपया उसे स्कैन करके पेमेंट करें, फिर 'हो गया' बोलें या I've Paid दबाएं।"
+                )
+            elif turn_lang in ("hi-latn", "hinglish"):
+                reply = (
+                    f"Screen par ₹{pending_total} ka UPI QR code ready hai. "
+                    "Scan karke pay kar dijiye, phir 'done' boliye ya I've Paid tap kijiye."
+                )
+            else:
+                reply = (
+                    f"I've generated a UPI QR code on your screen for ₹{pending_total}. "
+                    "Please scan and complete the payment, then say 'done' or click I've Paid."
+                )
+            yield _sse("token", {"text": reply})
+            yield _finish_assistant(reply)
+            return
+
+        saved_cards = _list_user_saved_cards()
+        if chosen_method == "add_new_card" or not saved_cards:
+            conv.payment_method = "card"
+            conv.payment_summary = "Card"
+            conv.payment_stage = "awaiting_new_card"
+            db.commit()
+            yield _sse(
+                "payment_ui",
+                {
+                    "mode": "add_card",
+                    "amount": pending_total,
+                    "cards": saved_cards,
+                    "confirmation_id": conv.pending_confirmation_id,
+                },
+            )
+            if turn_lang == "hi":
+                reply = (
+                    f"सुरक्षा कारणों से मैं नया कार्ड ऐड नहीं कर सकती। "
+                    f"₹{pending_total} का पेमेंट करने के लिए कृपया स्क्रीन पर दिए गए फॉर्म में अपना कार्ड जोड़ें।"
+                )
+            elif turn_lang in ("hi-latn", "hinglish"):
+                reply = (
+                    f"Due to security reasons, main naya card add nahi kar sakti. "
+                    f"₹{pending_total} pay karne ke liye please screen par Add Card form use kijiye."
+                )
+            else:
+                reply = (
+                    f"Due to security reasons, I am not allowed to add a new card. "
+                    f"Please use the Add Card form on your screen to pay ₹{pending_total}."
+                )
+            yield _sse("token", {"text": reply})
+            yield _finish_assistant(reply)
+            return
+
+        # Existing saved card(s) -> if we ALREADY asked to confirm this saved card and user confirms,
+        # place the order immediately instead of looping the question forever!
+        if conv.payment_stage == "awaiting_card_confirm" and is_confirm_card_intent(user_text):
+            async for ev in _place_pending_order(conv.payment_summary or "Card"):
+                yield ev
+            return
+
+        # Otherwise read card name + last4 and ask to confirm using it
+        msg_l = (user_text or "").lower()
+        selected = next(
+            (
+                c
+                for c in saved_cards
+                if c["nickname"].lower() in msg_l
+                or c["brand"].lower() in msg_l
+                or c["last4"] in msg_l
+            ),
+            saved_cards[0],
+        )
+        conv.payment_method = "card"
+        conv.payment_summary = f"{selected['nickname']} (•••• {selected['last4']})"
+        conv.payment_stage = "awaiting_card_confirm"
+        db.commit()
+        yield _sse(
+            "payment_ui",
+            {
+                "mode": "select_card",
+                "amount": pending_total,
+                "selected_card": selected,
+                "cards": saved_cards,
+                "confirmation_id": conv.pending_confirmation_id,
+            },
+        )
+        if turn_lang == "hi":
+            reply = (
+                f"मुझे आपका सेव किया हुआ कार्ड '{selected['nickname']}' मिला है, जिसके आखिरी अंक {selected['last4']} हैं। "
+                f"क्या आप ₹{pending_total} के लिए यही कार्ड इस्तेमाल करना चाहते हैं, या नया कार्ड जोड़ना चाहते हैं?"
+            )
+        elif turn_lang in ("hi-latn", "hinglish"):
+            reply = (
+                f"Aapka saved card '{selected['nickname']}' (ending in {selected['last4']}) mila hai. "
+                f"Kya aap ₹{pending_total} ke liye yahi card use karna chahenge, ya naya card add karein?"
+            )
+        else:
+            reply = (
+                f"I see your saved card '{selected['nickname']}' ending in {selected['last4']}. "
+                f"Do you want to use that card for ₹{pending_total}, or would you like to add a new card?"
+            )
+        yield _sse("token", {"text": reply})
+        yield _finish_assistant(reply)
+
+    if conv.pending_confirmation_id and is_add_new_card_intent(message):
+        async for ev in _handle_payment_selection("add_new_card", message):
+            yield ev
+        return
+
+    if conv.pending_confirmation_id and not _HAS_MODIFICATION_RE.search(message) and not _PAYMENT_QUESTION_RE.search(message):
+        awaiting_pay = conv.payment_stage in (
+            "awaiting_method",
+            "awaiting_upi",
+            "awaiting_card_confirm",
+            "awaiting_new_card",
+        )
+        chosen_method = detect_payment_method(message, awaiting_payment=awaiting_pay)
+        if chosen_method and (
+            awaiting_pay or conv.payment_method == chosen_method or len(message.split()) <= 8
+        ):
+            async for ev in _handle_payment_selection(chosen_method, message):
                 yield ev
             return
 
@@ -537,15 +841,35 @@ async def run_genie_turn(
 
     # 2b. Direct "place my order" / "checkout" / "order it with COD" fast-path:
     # NEVER auto-places in the same turn. Always creates a preview and asks for confirmation.
-    if not confirm_button and is_place_order_intent(message) and not _HAS_DISCOVERY_OR_ADD_RE.search(message):
+    # Let item-specific voice requests (e.g. "order the first one", "order masala dosa") go to the LLM so it adds + previews.
+    msg_low = message.lower()
+    mentions_seen_dish = any(
+        d.get("name") and str(d["name"]).lower() in msg_low for d in seen_dishes.values()
+    )
+    refs_specific_item = bool(_ORDER_ITEM_REF_RE.search(message)) or mentions_seen_dish
+    if (
+        not confirm_button
+        and is_place_order_intent(message)
+        and not _HAS_DISCOVERY_OR_ADD_RE.search(message)
+        and not refs_specific_item
+    ):
         async for ev in _preview_only_and_ask_confirm(use_existing_pending=False):
             yield ev
         return
 
-    # 3. Any other message drops the pending preview ("Yes, but make it two" is a change!)
+    # 3. Drop the pending preview ONLY if the user actually modifies the order/cart
+    # (keep it alive on ambiguous short utterances during payment selection so we don't loop preview_order!)
     if conv.pending_confirmation_id:
-        _clear_pending()
-        yield _sse("preview", {})
+        is_awaiting_pay = conv.payment_stage in (
+            "awaiting_method",
+            "awaiting_upi",
+            "awaiting_card_confirm",
+            "awaiting_new_card",
+        )
+        if _HAS_MODIFICATION_RE.search(message) or _HAS_DISCOVERY_OR_ADD_RE.search(message) or not is_awaiting_pay:
+            _clear_pending()
+            yield _sse("preview", {})
+            yield _sse("payment_ui", {})
 
     # Fetch current MCP tools and cart state concurrently to reduce latency
     mcp_tools, cart_res = await asyncio.gather(
@@ -559,6 +883,9 @@ async def run_genie_turn(
 
     # Build message history for LLM (short-term rolling summary + last 10 messages + long-term memory)
     mem_context = format_memory_context(user_mem, short_summary)
+    saved_card_labels = [
+        f"{c['nickname']} ({c['brand']} ending in {c['last4']})" for c in _list_user_saved_cards()
+    ]
     sys_prompt = build_system_prompt(
         city=profile_city,
         effective_diet=session_diet,
@@ -566,7 +893,11 @@ async def run_genie_turn(
         budget=conv.max_price if conv.max_price is not None else profile_budget,
         cart_summary=cart_data,
         memory_context=mem_context,
+        suggestion_context=suggestion_context,
         reply_lang=turn_lang,
+        pending_preview_total=conv.pending_total if conv.pending_confirmation_id else None,
+        payment_stage=conv.payment_stage if conv.pending_confirmation_id else None,
+        saved_card_labels=saved_card_labels,
     )
     llm_messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
     recent_msgs = conv.messages[-10:]
@@ -585,7 +916,10 @@ async def run_genie_turn(
     # 4. Hand-written tool-calling loop (max 8 tool calls)
     for _step in range(MAX_TOOL_CALLS + 1):
         t_llm = time.monotonic()
+        is_forced_text_step = _step == MAX_TOOL_CALLS
+        step_tools = [] if is_forced_text_step else openai_tools
         step_chunks: list[str] = []
+        emitted_live = False
         resp: LLMResponse | None = None
         last_exc: Exception | None = None
         for attempt in range(3):
@@ -594,15 +928,19 @@ async def run_genie_turn(
             try:
                 stream_fn = getattr(llm, "stream_complete", None)
                 if callable(stream_fn):
-                    async for item in stream_fn(llm_messages, openai_tools):
+                    async for item in stream_fn(llm_messages, step_tools):
                         if isinstance(item, str):
                             step_chunks.append(item)
+                            if is_forced_text_step:
+                                emitted_live = True
+                                streamed_any_text = True
+                                yield _sse("token", {"text": item})
                         else:
                             resp = item
                     if resp is None:
                         resp = LLMResponse(content="".join(step_chunks))
                 else:
-                    resp = await llm.complete(llm_messages, openai_tools)
+                    resp = await llm.complete(llm_messages, step_tools)
                 last_exc = None
                 break
             except Exception as exc:
@@ -612,7 +950,7 @@ async def run_genie_turn(
                     tok in msg_low for tok in ("timeout", "timed out", "429", "rate limit", "502", "503", "504", "connection")
                 )
                 # Only retry if no user-visible tokens were emitted and it's a transient error
-                if attempt < 2 and is_retryable:
+                if attempt < 2 and is_retryable and not emitted_live:
                     await asyncio.sleep(0.5 * (2 ** attempt))
                     continue
                 break
@@ -620,7 +958,9 @@ async def run_genie_turn(
             err_msg = f"LLM request failed: {last_exc}"
             yield _sse("error", {"code": "LLM_ERROR", "message": err_msg})
             yield _finish_assistant(
-                "Sorry, the AI service is temporarily busy or timed out. Please try again in a moment."
+                "".join(step_chunks)
+                if emitted_live
+                else "Sorry, the AI service is temporarily busy or timed out. Please try again in a moment."
             )
             return
         llm_total_ms += int((time.monotonic() - t_llm) * 1000)
@@ -629,8 +969,8 @@ async def run_genie_turn(
 
         if not resp.tool_calls:
             final_text = resp.content or "".join(step_chunks)
-            # Only emit streamed chunks for the FINAL non-tool step (never concatenate intermediate steps)
-            if step_chunks:
+            # Only emit buffered chunks for the FINAL non-tool step (never concatenate intermediate steps)
+            if step_chunks and not emitted_live:
                 streamed_any_text = True
                 for piece in step_chunks:
                     yield _sse("token", {"text": piece})
@@ -679,9 +1019,40 @@ async def run_genie_turn(
                 )
                 continue
 
+            # Genie-only tool: select_payment_method (delegates to the same deterministic payment UI handler)
+            if tc.name == "select_payment_method":
+                method = str(tc.arguments.get("method") or "").strip().lower()
+                if method not in ("cod", "upi", "card", "add_new_card"):
+                    method = "cod"
+                if not conv.pending_confirmation_id:
+                    # Create a fresh preview first if none is pending yet
+                    prev_res = await mcp_client.call_tool("preview_order", {})
+                    if not prev_res["ok"]:
+                        err = prev_res.get("error") or {}
+                        payload = err
+                        llm_messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc.id,
+                                "content": json.dumps(payload, ensure_ascii=False),
+                            }
+                        )
+                        continue
+                    preview_data = prev_res["data"]
+                    conv.pending_confirmation_id = preview_data["confirmation_id"]
+                    conv.pending_total = int(preview_data["total"])
+                    conv.pending_needs_high_value_ack = bool(preview_data.get("needs_high_value_ack", False))
+                    conv.pending_high_value_confirmed_once = False
+                    conv.payment_stage = "awaiting_method"
+                    db.commit()
+                    yield _sse("preview", preview_data)
+                async for ev in _handle_payment_selection(method, message):
+                    yield ev
+                return
+
             # Genie-only tool: present_options (NO MCP call, NO further LLM call, trusted IDs only)
             if tc.name == "present_options":
-                intro = str(tc.arguments.get("intro") or "Here are some options for you:").strip()
+                intro = str(tc.arguments.get("intro") or "").strip()
                 raw_ids = tc.arguments.get("dish_ids") or []
                 if isinstance(raw_ids, str):
                     raw_ids = [raw_ids]
@@ -698,7 +1069,29 @@ async def run_genie_turn(
                 present_options_called = True
                 if valid_cards:
                     yield _sse("cards", {"type": "cards", "items": valid_cards})
-                final_text = intro
+                    # Guarantee the spoken intro actually names the options even if the LLM forgot
+                    intro_low = intro.lower()
+                    mentions_any = any(
+                        str(c.get("name") or "").lower() in intro_low for c in valid_cards if c.get("name")
+                    )
+                    if not mentions_any:
+                        spoken_items = []
+                        for c in valid_cards[:4]:
+                            if turn_lang == "hi":
+                                spoken_items.append(f"{c['restaurant']} से {c['name']} ₹{c['price']}")
+                            else:
+                                spoken_items.append(f"{c['name']} from {c['restaurant']} for ₹{c['price']}")
+                        if turn_lang == "hi":
+                            joined = ", ".join(spoken_items[:-1]) + (f" और {spoken_items[-1]}" if len(spoken_items) > 1 else spoken_items[0])
+                            extra = f"ये विकल्प उपलब्ध हैं: {joined}। आप कौन सा लेना चाहेंगे?"
+                        elif turn_lang in ("hi-latn", "hinglish"):
+                            joined = ", ".join(spoken_items[:-1]) + (f" aur {spoken_items[-1]}" if len(spoken_items) > 1 else spoken_items[0])
+                            extra = f"Ye options hain: {joined}. Aap kaunsa try karna chahenge?"
+                        else:
+                            joined = ", ".join(spoken_items[:-1]) + (f", and {spoken_items[-1]}" if len(spoken_items) > 1 else spoken_items[0])
+                            extra = f"Here are your options: {joined}. Which one would you like?"
+                        intro = f"{intro} {extra}".strip() if intro else extra
+                final_text = intro or "Here are some options for you:"
                 break
 
             safe_args = _inject_constraints(

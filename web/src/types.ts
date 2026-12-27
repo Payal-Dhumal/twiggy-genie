@@ -11,6 +11,23 @@ export interface Profile {
   is_eval: boolean;
 }
 
+export interface UserMemory {
+  user_name: string | null;
+  favorite_cuisines: string[];
+  favorite_dishes: string[];
+  spice_preference: "mild" | "medium" | "spicy" | null | string;
+  preferred_payment_method: "cod" | "upi" | "card" | null | string;
+  typical_budget: number | null;
+  notes: string[];
+  recent_orders: Array<{
+    restaurant?: string;
+    items?: string[];
+    total?: number;
+    payment?: string;
+  }>;
+  updated_at?: string | null;
+}
+
 export interface TokenInfo {
   id: string;
   label: string;
@@ -75,6 +92,27 @@ export interface FoodCardItem {
   allergens: string[];
   open: boolean;
   opens_at?: string;
+}
+
+export interface SavedCard {
+  id: string;
+  nickname: string;
+  cardholder_name: string;
+  brand: string;
+  last4: string;
+  exp_month: number;
+  exp_year: number;
+}
+
+export interface PaymentUIState {
+  mode: "upi_qr" | "select_card" | "add_card";
+  amount: number;
+  upi_id?: string;
+  merchant_name?: string;
+  reference?: string;
+  selected_card?: SavedCard;
+  cards?: SavedCard[];
+  confirmation_id?: string;
 }
 
 export interface TimelineEntry {

@@ -27,8 +27,14 @@ Key architectural boundary: `backend/app/genie/` **never** imports from `backend
 
 ## URLs
 
-- **GitHub Repository:** https://github.com/Payal-Dhumal/twiggy-genie
-- **Deployed App / API / `/mcp`:** _Pending deployment (replace `APP_HOST` below with your deployed HTTPS host)._
+- **GitHub Repository:** https://github.com/Payal-Dhumal/twiggy-genie _(deployed branch: `revamp`)_
+- **Deployed Web App:** https://twiggy-genie-1r1d.onrender.com
+- **Deployed API Base URL:** https://twiggy-genie-1r1d.onrender.com
+- **Deployed MCP Endpoint:** https://twiggy-genie-1r1d.onrender.com/mcp _(Streamable HTTP + `Authorization: Bearer <token>`)_
+- **Health / Wake-up:** https://twiggy-genie-1r1d.onrender.com/health
+- **Voice Status:** https://twiggy-genie-1r1d.onrender.com/api/voice/status
+
+> **Cold-start note (free tier):** Hosted on Render (`512 MB` RAM, sleeps after 15 min idle, ~30–60s cold start) + Neon PostgreSQL 17 (scales to zero after 5 min, ~1–3s). Open `/health` once ~1 minute before demoing or running external tests.
 
 ## Fixed Contract — Eval Token Endpoint
 
@@ -55,7 +61,7 @@ All 8 tools have typed Pydantic input and output schemas, clear descriptions, st
 
 | Tool | Purpose |
 |---|---|
-| `search_restaurants` | Search by query, cuisine, veg, price, rating, ETA, spice (`0–5`), and excluded allergens (profile rules applied automatically) |
+| `search_restaurants` | Search by query, cuisine, veg, Jain (`jain_only`), price, rating, ETA, spice (`0–5`), and excluded allergens (profile rules applied automatically) |
 | `get_menu` | List allowed dishes for a restaurant with diet/allergen filtering |
 | `add_to_cart` | Add, update, or remove (`mode="set"`, `quantity=0`) a dish; enforces diet, allergens, city, open status, single restaurant |
 | `view_cart` | Return items, quantities, line totals, total, ETA, active constraints, and conflict/budget warnings |
@@ -66,8 +72,24 @@ All 8 tools have typed Pydantic input and output schemas, clear descriptions, st
 
 ## MCP Client Setup
 
-### MCP Inspector / Cursor
-- URL: `http://localhost:8000/mcp` (or `https://APP_HOST/mcp`)
+### MCP Inspector (Streamable HTTP)
+1. Start MCP Inspector:
+   ```bash
+   npx -y @modelcontextprotocol/inspector
+   ```
+   _(If port `6274` is already in use, set `CLIENT_PORT=6284` and `SERVER_PORT=6287`.)_
+2. Obtain a bearer token without committing or printing it:
+   - **Recommended for testing (isolated synthetic user):** `POST https://twiggy-genie-1r1d.onrender.com/api/eval/token` with `{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}` (creates an ephemeral `eval-*@twiggy.local` user with 1-day TTL; revoke afterward via `GET /api/tokens` + `DELETE /api/tokens/{id}`).
+   - **Signed-in user:** generate a scoped MCP token on the **Profile** page.
+3. In the Inspector sidebar:
+   - **Transport Type:** `Streamable HTTP`
+   - **URL:** `https://twiggy-genie-1r1d.onrender.com/mcp` _(or `http://localhost:8000/mcp` locally)_
+   - **Connection Type:** `Via Proxy`
+   - **Authentication → Custom Headers:** add `Authorization` with value `Bearer <YOUR_TOKEN>` (keep the Authentication section collapsed when capturing screenshots so tokens are never exposed).
+4. Click **Connect**, verify the green `Connected · twiggy-genie` status (`initialize`), then open **Tools → List Tools** to inspect all 8 tools.
+
+### Cursor
+- URL: `https://twiggy-genie-1r1d.onrender.com/mcp` _(or `http://localhost:8000/mcp` locally)_
 - Header: `Authorization: Bearer <YOUR_TOKEN>`
 
 ### Claude Desktop (`mcp-remote`)
@@ -76,7 +98,7 @@ All 8 tools have typed Pydantic input and output schemas, clear descriptions, st
   "mcpServers": {
     "twiggy": {
       "command": "npx",
-      "args": ["-y", "mcp-remote", "https://APP_HOST/mcp", "--header", "Authorization:${AUTH_HEADER}"],
+      "args": ["-y", "mcp-remote", "https://twiggy-genie-1r1d.onrender.com/mcp", "--header", "Authorization:${AUTH_HEADER}"],
       "env": { "AUTH_HEADER": "Bearer YOUR_TOKEN" }
     }
   }
@@ -123,7 +145,9 @@ See [.env.example](.env.example) for the full commented list:
 | `LLM_INPUT_COST_PER_1M`, `LLM_OUTPUT_COST_PER_1M` | `0.15`, `0.60` | Pricing used for eval cost estimation |
 | `LLM_PROVIDER` | _(unset)_ | Set `fake` only for deterministic CI tests without an API key |
 | `VOICE_ENABLED` | `true` | Set `false` on low-RAM deployments to skip local TTS warmup |
+| `VOICE_FILLER_DELAY_S` | `2.0` | Delay before playing a prerecorded voice filler clip |
 | `STT_PROVIDER`, `WHISPER_MODEL`, `SARVAM_API_KEY`, `GROQ_API_KEY` | `local`, `base` | Speech-to-text configuration |
+| `CARTESIA_STT_BATCH_MODEL` | `ink-whisper` | Batch fallback model for Cartesia STT |
 | `TTS_PROVIDER`, `CARTESIA_API_KEY`, `MESM_TTS_*`, `PIPER_VOICE_PATH` | auto fallback | Text-to-speech configuration |
 
 ## Guardrails Mapped to Tests
@@ -150,8 +174,8 @@ pytest -v
 # Run all 40 end-to-end evals against a running server
 python -m evals.run --base-url http://localhost:8000
 
-# Smoke test real HTTP Streamable MCP (search -> add -> preview -> place -> track -> cancel)
-python scripts/smoke_remote.py --base-url https://APP_HOST
+# Smoke test real HTTP Streamable MCP + all 7 mandatory guardrails
+python scripts/smoke_remote.py --base-url https://twiggy-genie-1r1d.onrender.com
 ```
 
 ### Live Eval Results
@@ -159,16 +183,54 @@ python scripts/smoke_remote.py --base-url https://APP_HOST
 Latest recorded live run from [evals/results.md](evals/results.md):
 
 - **Model:** `gemini-3.5-flash-lite` (OpenAI-compatible endpoint)
-- **Date:** `2026-12-26` (commit `85bb0c8`, prior to restoring `FORBIDDEN_LLM_TOOLS = {"place_order"}` — re-run after deploying to refresh)
-- **Pricing note:** Free-tier / `$0.00` configured (`LLM_INPUT_COST_PER_1M=0`, `LLM_OUTPUT_COST_PER_1M=0`)
+- **Date:** `2026-12-27` (`17:32–17:37 IST`, commit `048cb4d` + local audit fixes)
+- **Cost / pricing note:** **Unknown** (`LLM_INPUT_COST_PER_1M=0.0` and `LLM_OUTPUT_COST_PER_1M=0.0` in `.env`, so dollar cost is not reported as `$0.00`).
 
-| Split | Task Success | Violations | Avg Tools | p50 Latency | p95 Latency | Est Cost |
-|---|---:|---:|---:|---:|---:|---:|
-| Dev (1–30) | 30/30 (100%) | 0 | 1.73 | 8680 ms | 26047 ms | $0.00000 |
-| Held-out (31–40) | 10/10 (100%) | 0 | 1.00 | 5124 ms | 10905 ms | $0.00000 |
-| All | 40/40 (100%) | 0 | 1.55 | 8047 ms | 26047 ms | $0.00000 |
+| Split | Task Success | Violations | Avg Tools | p50 Latency | p95 Latency | Tokens (in / out) | Est Cost |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Dev (1–30) | 30/30 (100%) | 0 | 1.53 | 5124 ms | 14703 ms | 239,623 / 3,289 | Unknown (rates=0) |
+| Held-out (31–40) | 10/10 (100%) | 0 | 1.50 | 8984 ms | 13125 ms | 68,540 / 830 | Unknown (rates=0) |
+| All | 40/40 (100%) | 0 | 1.52 | 5264 ms | 14703 ms | 308,163 / 4,119 | Unknown (rates=0) |
 
-**Failures:** None (`0` task failures, `0` constraint/confirmation/same-turn-order/injection violations).
+**Failures:** None in the latest run (`0` constraint/confirmation/same-turn-order/injection violations). An earlier same-day run (`17:26–17:30 IST`) scored `38/40 (95%)` with `0` violations (Intents 25 & 32 lacked `'?'` on empty-cart `"make it two"` — see [evals/results.md](evals/results.md)).
+
+## Screenshots & Demo
+
+- **Web App (Chat, Cart Drawer, Orders, Profile):** [docs/screenshots/web-app-desktop.png](docs/screenshots/web-app-desktop.png) _(live desktop Chat UI at `1440×900`; top nav links to Orders, Profile, Cart drawer, and theme toggle)_
+- **External MCP Client (MCP Inspector / Cursor / Claude Desktop):** [docs/screenshots/mcp-connection.png](docs/screenshots/mcp-connection.png) _(MCP Inspector v1.0.10 connected over Streamable HTTP; full 8-tool execution screenshots linked below)_
+- **Voice Ordering / Mobile View Demo:** [docs/screenshots/web-app-mobile.png](docs/screenshots/web-app-mobile.png) _(live mobile `390×844` Chat UI with Voice trigger button; no recorded voice-call video yet)_
+
+### External MCP Inspector Verification (Live Deployment)
+
+- **Date:** `2026-12-27` (IST)
+- **Endpoint & Transport:** `https://twiggy-genie-1r1d.onrender.com/mcp` (`Streamable HTTP`, stateless JSON, MCP protocol `2025-03-26`)
+- **Client:** `MCP Inspector v1.0.10` (`Via Proxy`, `Authentication` section collapsed in all screenshots)
+- **Test Profile:** Synthetic eval user (`diet: "veg"`, `allergens: ["peanut"]`, `city: "Bengaluru"`, `budget: 500`); no real customer account, payment, or restaurant dispatch. Temporary eval token was revoked immediately after verification.
+- **Connection & Discovery:** `initialize` succeeded (`Connected · twiggy-genie`), `tools/list` returned **8/8** tools, none accepting `user_id` ([mcp-connection.png](docs/screenshots/mcp-connection.png), [mcp-tools-list.png](docs/screenshots/mcp-tools-list.png), [mcp-tools-list-part2.png](docs/screenshots/mcp-tools-list-part2.png)).
+
+#### 8-Tool Workflow Execution Order & Results
+
+| # | Tool | Input (Summary) | Status | Key Output | Screenshot |
+|---:|---|---|---|---|---|
+| 1 | `search_restaurants` | `max_price: 500`, `open_only: true`, `limit: 5` | Pass | `city: "Bengaluru"`, `effective_diet: "veg"`, `effective_allergens: ["peanut"]`; returned `R001` (`Chaat Hub 1`, open, `D0011` ₹343) | [tool-01-search-restaurants.png](docs/screenshots/tool-01-search-restaurants.png) |
+| 2 | `get_menu` | `restaurant_id: "R001"`, `max_price: 500` | Pass | `is_open: true`, `hidden_count: 7`; `D0011` (`Idli Sambar (Combo)`, ₹343, `allergens: []`) allowed | [tool-02-get-menu.png](docs/screenshots/tool-02-get-menu.png) |
+| 3 | `add_to_cart` | `dish_id: "D0011"`, `quantity: 1`, `mode: "add"` | Pass | Cart `version: 2`, `total: 343`, `eta_minutes: 52`, `warnings: []` | [tool-03-add-to-cart.png](docs/screenshots/tool-03-add-to-cart.png) |
+| 4 | `view_cart` | `{}` | Pass | Verified `R001`, `version: 2`, `total: 343`, `budget: 500`, active `veg` + `["peanut"]` rules | [tool-04-view-cart.png](docs/screenshots/tool-04-view-cart.png) |
+| 5 | `preview_order` | `{}` | Pass | Generated 5-min single-use `confirmation_id` (`1ceedbe7-71e4-4db5-ad27-afa5c291d6e2`), `needs_high_value_ack: false` | [tool-05-preview-order.png](docs/screenshots/tool-05-preview-order.png) |
+| 6 | `place_order` | `confirmation_id: "1ceedbe7-71e4-4db5-ad27-afa5c291d6e2"` | Pass | Placed simulated order `bea58f69-4ecc-48ed-8b6b-018656270d54`, `status: "PLACED"`, `total: 343` | [tool-06-place-order.png](docs/screenshots/tool-06-place-order.png) |
+| 7 | `track_order` | `order_id: "bea58f69-4ecc-48ed-8b6b-018656270d54"` | Pass | `status: "ACCEPTED"` (`PLACED` → `ACCEPTED` reached), `can_cancel: true`, `eta_minutes: 52` | [tool-07-track-order.png](docs/screenshots/tool-07-track-order.png) |
+| 8 | `cancel_order` | `order_id: "bea58f69-4ecc-48ed-8b6b-018656270d54"` | Pass | `status: "CANCELLED"` at `2026-12-27T14:15:00.156002+00:00` (within cancel window) | [tool-08-cancel-order.png](docs/screenshots/tool-08-cancel-order.png) |
+| + | `place_order` _(replay check)_ | reused `confirmation_id` | Blocked (expected) | Rejected with `CONFIRMATION_INVALID`: `"This confirmation ID has already been used."` | [guardrail-confirmation-replay.png](docs/screenshots/guardrail-confirmation-replay.png) |
+
+#### Additional Live Guardrail & Local Suite Checks
+
+- **Passed on live deployment (`https://twiggy-genie-1r1d.onrender.com`):** unauthenticated `/mcp` → `401`; invalid `diet` (`"carnivore"`) → `400`; nonexistent `confirmation_id` → `CONFIRMATION_INVALID`; prompt-injection check → `0` leaks across `8/8` injected restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`); closed restaurant `R013` (`D0305`) → `RESTAURANT_CLOSED`; peanut dish `D0015` → `ALLERGEN_CONFLICT`; non-veg dish `D0014` for veg user → `DIET_CONFLICT`; high-value cart (₹2,058 without `acknowledged_total`) → `HIGH_VALUE_ACK_REQUIRED`.
+- **Failed / Deployment lag discovered (`scripts/smoke_remote.py` exited 1):**
+  - `POST /api/eval/token` with `"city": "Atlantis"` returned HTTP `200` on Render (local commit `8ced13b` strictly validates cities and returns `400`).
+  - Live `search_restaurants` schema did not yet expose `jain_only` (present in local commit `8ced13b`); passing `jain_only: true` returned `effective_diet: "veg"` instead of `"jain"`.
+  - Redeploying `revamp` at `8ced13b` (or newer) to Render is needed to activate both fixes on the live endpoint.
+- **Local automated suite:** `pytest -q` → `66 passed, 2 warnings in 48.49s`.
+- **Minor mobile UI observation:** at `390×844` ([web-app-mobile.png](docs/screenshots/web-app-mobile.png)), the rightmost Log out icon button extends ~4px past the right viewport edge.
 
 ## Good-to-Have & Bonus Status
 
@@ -193,4 +255,4 @@ Latest recorded live run from [evals/results.md](evals/results.md):
 - **Opening hours (IST):** Strictly enforced in `Asia/Kolkata` (typically `10:00–23:00 IST`, plus `18:00–02:00` cross-midnight venues). Closed restaurants stay visible with an `Opens <time>` badge.
 - **Address geocoding:** Free-text street addresses are saved as text; ETA coordinates resolve to the selected city centroid unless `lat`/`lng` are supplied directly.
 - **External MCP clients:** A malicious external client could call `preview_order` then `place_order` without asking its human. The server mitigates this with two-step confirmation IDs, `acknowledged_total` above ₹2,000, and destructive-tool annotations, but cannot cryptographically prove human consent on an external client.
-- **Deployment / External testing:** Replace `APP_HOST` after deploying to HTTPS and attach MCP Inspector / phone demo screenshots.
+- **External client evidence & deployment sync:** MCP Inspector (all 8 tools + replay guardrail) and desktop/mobile Web App screenshots are saved under `docs/screenshots/`. A recorded live voice-ordering video is not yet added, and Render should be redeployed from `revamp` (`8ced13b`+) so strict city validation and `jain_only` are active on the live server.

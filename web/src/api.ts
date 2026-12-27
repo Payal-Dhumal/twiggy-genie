@@ -1,4 +1,4 @@
-import type { Cart, FoodCardItem, Order, PreviewOrder, Profile, TokenInfo, ToolTraceItem } from "./types";
+import type { Cart, FoodCardItem, Order, PaymentUIState, PreviewOrder, Profile, SavedCard, TokenInfo, ToolTraceItem, UserMemory } from "./types";
 
 export class ApiError extends Error {
   code?: string;
@@ -105,6 +105,20 @@ export const api = {
   listOrders: () => jsonFetch<Order[]>("/api/orders"),
   cancelOrder: (orderId: string) =>
     jsonFetch<{ order_id: string; status: string }>(`/api/orders/${orderId}/cancel`, { method: "POST" }),
+  listCards: () => jsonFetch<SavedCard[]>("/api/payments/cards"),
+  saveCard: (body: {
+    nickname: string;
+    cardholder_name: string;
+    brand: string;
+    last4: string;
+    exp_month: number;
+    exp_year: number;
+  }) => jsonFetch<SavedCard>("/api/payments/cards", { method: "POST", body: JSON.stringify(body) }),
+  deleteCard: (cardId: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/payments/cards/${cardId}`, { method: "DELETE" }),
+  getMemory: () => jsonFetch<UserMemory>("/api/memory"),
+  updateMemory: (body: Partial<UserMemory>) =>
+    jsonFetch<UserMemory>("/api/memory", { method: "PUT", body: JSON.stringify(body) }),
   speak: async (text: string, signal?: AbortSignal): Promise<{ blob: Blob | null; engine: string | null }> => {
     const res = await fetch("/api/voice/speak", {
       method: "POST",
@@ -138,6 +152,7 @@ export interface StreamCallbacks {
   onCards?: (items: FoodCardItem[]) => void;
   onCart: (cart: Cart) => void;
   onPreview: (preview: unknown) => void;
+  onPaymentUI?: (paymentUi: PaymentUIState | null) => void;
   onOrderStatus: (order: Order) => void;
   onError: (message: string) => void;
   onDone: (meta: Record<string, unknown>) => void;
@@ -243,6 +258,13 @@ export async function streamChat(
           break;
         case "preview":
           callbacks.onPreview(payload);
+          break;
+        case "payment_ui":
+          if (payload && typeof payload === "object" && payload.mode) {
+            callbacks.onPaymentUI?.(payload as PaymentUIState);
+          } else {
+            callbacks.onPaymentUI?.(null);
+          }
           break;
         case "order_status":
           callbacks.onOrderStatus(payload);

@@ -80,6 +80,7 @@ def init_db() -> None:
         "ALTER TABLE genie_conversations ADD COLUMN payment_method VARCHAR(32)",
         "ALTER TABLE genie_conversations ADD COLUMN payment_summary VARCHAR(120)",
         "ALTER TABLE genie_conversations ADD COLUMN short_term_summary TEXT",
+        "ALTER TABLE genie_user_memory ADD COLUMN user_name VARCHAR(120)",
     ]
     with engine.connect() as conn:
         for stmt in add_cols:

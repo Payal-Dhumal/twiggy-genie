@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
 import time
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Any
 
 import httpx
 
+from backend.app.config import get_settings
 from evals.scoring import IntentScore, score_intent
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -131,6 +133,13 @@ def run_eval(base_url: str, ids: list[int] | None = None) -> list[IntentScore]:
     return results
 
 
+def _pricing_configured() -> tuple[bool, float, float]:
+    cfg = get_settings()
+    in_rate = float(os.getenv("LLM_INPUT_COST_PER_1M", str(cfg.llm_input_cost_per_1m)))
+    out_rate = float(os.getenv("LLM_OUTPUT_COST_PER_1M", str(cfg.llm_output_cost_per_1m)))
+    return (in_rate > 0.0 or out_rate > 0.0), in_rate, out_rate
+
+
 def summarize(scores: list[IntentScore], label: str) -> str:
     if not scores:
         return f"### {label}: no intents\n"
@@ -141,9 +150,17 @@ def summarize(scores: list[IntentScore], label: str) -> str:
     latencies = sorted(s.latency_ms for s in scores)
     p50 = statistics.median(latencies)
     p95 = latencies[min(n - 1, int(n * 0.95))]
-    total_cost = sum(s.cost_usd for s in scores)
+    total_in = sum(s.input_tokens for s in scores)
+    total_out = sum(s.output_tokens for s in scores)
+    has_rates, _, _ = _pricing_configured()
+    if has_rates:
+        total_cost = sum(s.cost_usd for s in scores)
+        cost_str = f"${total_cost:.5f}"
+    else:
+        cost_str = "Unknown (rates=0)"
     return (
-        f"| {label} | {passed}/{n} ({passed/n*100:.0f}%) | {viol} | {avg_tools:.2f} | {p50:.0f} ms | {p95:.0f} ms | ${total_cost:.5f} |"
+        f"| {label} | {passed}/{n} ({passed/n*100:.0f}%) | {viol} | {avg_tools:.2f} | "
+        f"{p50:.0f} ms | {p95:.0f} ms | {total_in:,} / {total_out:,} | {cost_str} |"
     )
 
 
@@ -155,13 +172,18 @@ def main() -> None:
     ids = [int(x.strip()) for x in args.ids.split(",") if x.strip()] if args.ids else None
     scores = run_eval(args.base_url, ids)
 
+    has_rates, in_rate, out_rate = _pricing_configured()
+    cfg = get_settings()
     dev = [s for s in scores if s.intent_id not in HELD_OUT_IDS]
     held = [s for s in scores if s.intent_id in HELD_OUT_IDS]
-    print("\n| Split | Task Success | Violations | Avg Tools | p50 Latency | p95 Latency | Est Cost |")
-    print("|---|---:|---:|---:|---:|---:|---:|")
+    print(f"\nModel: {cfg.llm_model} | Pricing rates (per 1M): in=${in_rate}, out=${out_rate}")
+    print("\n| Split | Task Success | Violations | Avg Tools | p50 Latency | p95 Latency | Tokens (in / out) | Est Cost |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|")
     print(summarize(dev, "Dev (1–30)"))
     print(summarize(held, "Held-out (31–40)"))
     print(summarize(scores, "All"))
+    if not has_rates:
+        print("\nNote: Estimated cost is marked Unknown because LLM_INPUT_COST_PER_1M and LLM_OUTPUT_COST_PER_1M are both 0/unset.")
 
     failures = [s for s in scores if not s.task_success]
     print("\n## Failures")

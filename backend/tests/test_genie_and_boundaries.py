@@ -431,7 +431,7 @@ def test_eval_scorer_flags_same_turn_preview_and_order():
 
 @pytest.mark.asyncio
 async def test_genie_asks_payment_method_then_places_on_choice(db, test_db_url):
-    """'place my order' previews & asks payment method (0 orders); choosing 'UPI' next turn places it (1 order)."""
+    """'place my order' previews & asks payment method (0 orders); choosing 'UPI' shows QR, then 'done' places it (1 order)."""
     user, token = create_eval_user_and_token(db, diet="veg", allergens=[], city="Bengaluru")
     safe_dish = db.execute(
         select(Dish)
@@ -473,6 +473,7 @@ async def test_genie_asks_payment_method_then_places_on_choice(db, test_db_url):
         text1 = "".join(p["text"] for e, p in ev1 if e == "token").lower()
         assert "cash on delivery" in text1 and "upi" in text1 and "card" in text1
 
+        # Choosing UPI opens the QR payment panel instead of placing immediately
         ev2 = await _collect_sse(
             run_genie_turn(
                 db=db,
@@ -485,10 +486,309 @@ async def test_genie_asks_payment_method_then_places_on_choice(db, test_db_url):
                 profile_diet="veg",
             )
         )
-        assert any(e == "order_status" for e, _ in ev2)
-        text2 = "".join(p["text"] for e, p in ev2 if e == "token")
-        assert "Order placed!" in text2
-        assert "UPI" in text2
+        assert any(e == "payment_ui" and p.get("mode") == "upi_qr" for e, p in ev2)
+        assert not any(e == "order_status" for e, _ in ev2)
+
+        # Saying 'done' completes payment and returns a meaningful order summary
+        ev3 = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message="done",
+                conversation_id=conv_id,
+                mcp_client=mcp_client,
+                llm_client=ScriptedFakeLLM([]),
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        assert any(e == "order_status" for e, _ in ev3)
+        text3 = "".join(p["text"] for e, p in ev3 if e == "token")
+        assert "Order placed!" in text3
+        assert safe_dish.name in text3
+        assert "UPI" in text3
+        assert "order reference" in text3.lower()
+
+
+@pytest.mark.asyncio
+async def test_card_payment_saved_and_new_card_security_flow(db, test_db_url):
+    """Card flow shows Add Card form with security notice when none saved, and reads existing card name when saved."""
+    from backend.app.genie.models import SavedCard
+
+    user, token = create_eval_user_and_token(db, diet="veg", allergens=[], city="Bengaluru")
+    safe_dish = db.execute(
+        select(Dish)
+        .join(Restaurant, Dish.restaurant_id == Restaurant.id)
+        .where(
+            Restaurant.city == "Bengaluru",
+            Restaurant.is_open.is_(True),
+            Restaurant.open_hours == "10:00-23:00",
+            Dish.veg_type == "veg",
+            Dish.price < 400,
+        )
+        .limit(1)
+    ).scalar_one()
+
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        mcp_client = MCPToolClient(
+            mcp_url="http://localhost:8000/mcp",
+            bearer_token=token,
+            transport=httpx.ASGITransport(app=app),
+        )
+        assert (await mcp_client.call_tool("add_to_cart", {"dish_id": safe_dish.id, "quantity": 1}))["ok"]
+
+        ev1 = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message="place my order",
+                conversation_id=None,
+                mcp_client=mcp_client,
+                llm_client=ScriptedFakeLLM([]),
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        conv_id = next(p["conversation_id"] for e, p in ev1 if e == "done")
+
+        # 1. No saved card -> Add Card form + security message
+        ev2 = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message="card",
+                conversation_id=conv_id,
+                mcp_client=mcp_client,
+                llm_client=ScriptedFakeLLM([]),
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        assert any(e == "payment_ui" and p.get("mode") == "add_card" for e, p in ev2)
+        text2 = "".join(p["text"] for e, p in ev2 if e == "token").lower()
+        assert "security reasons" in text2 and "not allowed to add a new card" in text2
+
+        # 2. Save a card -> selecting 'card' reads its name and asks to use it
+        db.add(
+            SavedCard(
+                user_id=user.id,
+                nickname="Payal HDFC Visa",
+                cardholder_name="Payal Dhumal",
+                brand="Visa",
+                last4="4242",
+                exp_month=8,
+                exp_year=2029,
+            )
+        )
+        db.commit()
+
+        ev3 = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message="card",
+                conversation_id=conv_id,
+                mcp_client=mcp_client,
+                llm_client=ScriptedFakeLLM([]),
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        assert any(e == "payment_ui" and p.get("mode") == "select_card" for e, p in ev3)
+        text3 = "".join(p["text"] for e, p in ev3 if e == "token")
+        assert "Payal HDFC Visa" in text3 and "4242" in text3
+
+        # 3. Saying 'add a new card' switches back to add_card with security notice
+        ev4 = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message="add a new card",
+                conversation_id=conv_id,
+                mcp_client=mcp_client,
+                llm_client=ScriptedFakeLLM([]),
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        assert any(e == "payment_ui" and p.get("mode") == "add_card" for e, p in ev4)
+        text4 = "".join(p["text"] for e, p in ev4 if e == "token").lower()
+        assert "security reasons" in text4
+
+        # 4. Select saved card again, then confirm with natural phrases ("use this card." / "यही card use कर दो।") — NEVER loops!
+        for confirm_phrase in ("use this card.", "यही card use कर दो।", "यही card use करो।"):
+            # Fresh cart + preview + select saved card
+            assert (await mcp_client.call_tool("add_to_cart", {"dish_id": safe_dish.id, "quantity": 1}))["ok"]
+            e_prev = await _collect_sse(
+                run_genie_turn(
+                    db=db,
+                    user_id=user.id,
+                    message="place my order",
+                    conversation_id=None,
+                    mcp_client=mcp_client,
+                    llm_client=ScriptedFakeLLM([]),
+                    profile_city="Bengaluru",
+                    profile_diet="veg",
+                )
+            )
+            cid = next(p["conversation_id"] for e, p in e_prev if e == "done")
+            e_sel = await _collect_sse(
+                run_genie_turn(
+                    db=db,
+                    user_id=user.id,
+                    message="card",
+                    conversation_id=cid,
+                    mcp_client=mcp_client,
+                    llm_client=ScriptedFakeLLM([]),
+                    profile_city="Bengaluru",
+                    profile_diet="veg",
+                )
+            )
+            assert any(e == "payment_ui" and p.get("mode") == "select_card" for e, p in e_sel)
+
+            e_conf = await _collect_sse(
+                run_genie_turn(
+                    db=db,
+                    user_id=user.id,
+                    message=confirm_phrase,
+                    conversation_id=cid,
+                    mcp_client=mcp_client,
+                    llm_client=ScriptedFakeLLM([]),
+                    profile_city="Bengaluru",
+                    profile_diet="veg",
+                )
+            )
+            assert any(e == "order_status" for e, _ in e_conf), f"Failed to place on {confirm_phrase!r}: {e_conf}"
+            assert not any(e == "payment_ui" and p.get("mode") == "select_card" for e, p in e_conf)
+
+
+@pytest.mark.asyncio
+async def test_payment_stt_homophones_and_select_payment_method_tool(db, test_db_url):
+    """Exact log regressions: 'called.' -> card, 'UBA.' -> UPI QR, and LLM select_payment_method tool works."""
+    user, token = create_eval_user_and_token(db, diet="veg", allergens=[], city="Bengaluru")
+    safe_dish = db.execute(
+        select(Dish)
+        .join(Restaurant, Dish.restaurant_id == Restaurant.id)
+        .where(
+            Restaurant.city == "Bengaluru",
+            Restaurant.is_open.is_(True),
+            Restaurant.open_hours == "10:00-23:00",
+            Dish.veg_type == "veg",
+            Dish.price < 400,
+        )
+        .limit(1)
+    ).scalar_one()
+
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        mcp_client = MCPToolClient(
+            mcp_url="http://localhost:8000/mcp",
+            bearer_token=token,
+            transport=httpx.ASGITransport(app=app),
+        )
+        assert (await mcp_client.call_tool("add_to_cart", {"dish_id": safe_dish.id, "quantity": 1}))["ok"]
+
+        ev1 = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message="place my order",
+                conversation_id=None,
+                mcp_client=mcp_client,
+                llm_client=ScriptedFakeLLM([]),
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        conv_id = next(p["conversation_id"] for e, p in ev1 if e == "done")
+
+        # 1. 'called.' (Cartesia ink-2 mishear of 'card') triggers add_card form
+        ev_card = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message="called.",
+                conversation_id=conv_id,
+                mcp_client=mcp_client,
+                llm_client=ScriptedFakeLLM([]),
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        assert any(e == "payment_ui" and p.get("mode") == "add_card" for e, p in ev_card)
+        assert "security reasons" in "".join(p["text"] for e, p in ev_card if e == "token").lower()
+
+        # 2. 'UBA.' (Cartesia ink-2 mishear of 'UPI') triggers UPI QR without re-previewing
+        ev_upi = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message="UBA.",
+                conversation_id=conv_id,
+                mcp_client=mcp_client,
+                llm_client=ScriptedFakeLLM([]),
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        assert any(e == "payment_ui" and p.get("mode") == "upi_qr" for e, p in ev_upi)
+
+        # 3. Gemini calling select_payment_method tool directly opens the right payment UI
+        ev_tool = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message="please open the online scan option",
+                conversation_id=conv_id,
+                mcp_client=mcp_client,
+                llm_client=ScriptedFakeLLM(
+                    [
+                        LLMResponse(
+                            tool_calls=[
+                                ToolCall(id="pm1", name="select_payment_method", arguments={"method": "upi"})
+                            ]
+                        )
+                    ]
+                ),
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        assert any(e == "payment_ui" and p.get("mode") == "upi_qr" for e, p in ev_tool)
+
+
+@pytest.mark.asyncio
+async def test_end_conversation_sets_end_call(db, test_db_url):
+    from backend.app.genie.constraints import is_end_conversation_intent
+
+    assert is_end_conversation_intent("All right, thank you.") is True
+    assert is_end_conversation_intent("thanks bye") is True
+    assert is_end_conversation_intent("धन्यवाद") is True
+    assert is_end_conversation_intent("thank you, add masala dosa") is False
+
+    user, token = create_eval_user_and_token(db, diet="veg", allergens=[], city="Bengaluru")
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        mcp_client = MCPToolClient(
+            mcp_url="http://localhost:8000/mcp",
+            bearer_token=token,
+            transport=httpx.ASGITransport(app=app),
+        )
+        ev = await _collect_sse(
+            run_genie_turn(
+                db=db,
+                user_id=user.id,
+                message="All right, thank you.",
+                conversation_id=None,
+                mcp_client=mcp_client,
+                llm_client=ScriptedFakeLLM([]),
+                profile_city="Bengaluru",
+                profile_diet="veg",
+            )
+        )
+        done_meta = next(p for e, p in ev if e == "done")
+        assert done_meta.get("end_call") is True
 
 
 @pytest.mark.asyncio
@@ -600,7 +900,9 @@ async def test_devanagari_place_order_and_llm_preview_sets_awaiting_method(db, t
             )
         )
         assert any(e == "order_status" for e, _ in ev_done)
-        assert "Cash on Delivery" in "".join(p["text"] for e, p in ev_done if e == "token")
+        ev_done_text = "".join(p["text"] for e, p in ev_done if e == "token")
+        assert "कैश ऑन डिलीवरी" in ev_done_text or "Cash on Delivery" in ev_done_text
+        assert "ऑर्डर रेफरेंस" in ev_done_text or "order reference" in ev_done_text.lower()
 
 
 @pytest.mark.asyncio
@@ -648,5 +950,43 @@ async def test_genie_long_and_short_term_memory(db, test_db_url):
     assert "Masala Dosa" in ctx
     assert "UPI" in ctx
     assert "Turn 0 request" in ctx
+
+
+def test_user_memory_name_extraction_and_json_sync(db, test_db_url):
+    from backend.app.genie.memory import (
+        _safe_user_memory_path,
+        format_memory_context,
+        memory_to_dict,
+        update_memory_from_dict,
+        update_memory_from_message,
+    )
+
+    user, _token = create_eval_user_and_token(db, diet="veg", allergens=[], city="Pune")
+    mem = update_memory_from_message(db, user.id, "Hi! My name is Payal and I love South Indian spicy food.")
+    assert mem.user_name == "Payal"
+    assert "South Indian" in mem.favorite_cuisines_json
+    assert mem.spice_preference == "spicy"
+
+    # JSON file is persisted cleanly and readable
+    jpath = _safe_user_memory_path(user.id)
+    assert jpath.exists()
+    saved = json.loads(jpath.read_text(encoding="utf-8"))
+    assert saved["user_name"] == "Payal"
+    assert "South Indian" in saved["favorite_cuisines"]
+
+    # Non-name phrase must not overwrite name
+    mem2 = update_memory_from_message(db, user.id, "I am hungry and veg.")
+    assert mem2.user_name == "Payal"
+
+    # Included in prompt memory context
+    ctx = format_memory_context(mem2, None)
+    assert "Payal" in ctx
+    assert "South Indian" in ctx
+
+    # Manual JSON dict update works cleanly
+    mem3 = update_memory_from_dict(db, user.id, {"notes": ["crispy dosa"], "spice_preference": "medium"})
+    assert memory_to_dict(mem3)["spice_preference"] == "medium"
+    assert "crispy dosa" in memory_to_dict(mem3)["notes"]
+    jpath.unlink(missing_ok=True)
 
 
