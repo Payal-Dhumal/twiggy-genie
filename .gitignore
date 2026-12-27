@@ -11,6 +11,7 @@ __pycache__/
 !.env.example
 *.log
 *.wav
+!backend/app/voice/welcome/*.wav
 gemini_tts_key.txt
 github_token.txt
 render_api_key.txt
